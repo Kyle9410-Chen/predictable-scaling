@@ -1,12 +1,16 @@
 import torch
 
 from transformers import AutoModelForCausalLM
-from muonium import Muon
+from muonium import Muon, BufferSpec, MuonAlgorithm, register_muon_algorithm
+from muonium.optim.algorithms import orthogonalize_single
+
 from torch import Tensor
 from torch.optim import Optimizer
+import re
 import torch.distributed as dist
 
 LINEAR_STATE_KEYS = {"exp_avg", "momentum_buffer", "grad_avg"}
+MUON_FAMILY = {"muon", "muon_rowgain"}
 
 class DistributedMuon(Muon):
     """Muon where each rank orthogonalizes only the matrices it owns, then
@@ -32,7 +36,7 @@ class DistributedMuon(Muon):
         mine = []
         for g in groups:
             g = dict(g)
-            if g.get("algorithm", "muon") == "muon":
+            if g.get("algorithm", "muon") in MUON_FAMILY:
                 g["params"] = [p for p in g["params"] if owner_of[id(p)] == rank]
             mine.append(g)
         name_of = {id(p): g["name"] for g in mine for p in g["params"]}
@@ -65,28 +69,47 @@ class DistributedMuon(Muon):
             else:
                 p.grad.detach().zero_()
 
-def muon(model: AutoModelForCausalLM, adam_lr=1e-3, adam_beta1=0.9,adam_beta2=0.95, muon_lr=1e-2, muon_momentum=0.95, wd=0.1, adam_eps=1e-8) -> Muon:
-    muon_params = [p for n, p in model.named_parameters() if p.ndim >= 2 and "embed" not in n]
+def _apply_rowgain(g: dict, rowgain_param: dict | None) -> dict:
+    if rowgain_param is None or g.get("algorithm") != "muon":
+        return g
+    return {**g, "algorithm": "muon_rowgain", "rg_lr0": float(g["lr"]), **rowgain_param}
+
+def _split_rowgain(g: dict, names: list[str], named: dict, rowgain: dict | None) -> list[dict]:
+    """Split one group into [plain, row-gain] by regex on parameter names; empty parts are dropped."""
+    if rowgain is None or g.get("algorithm", "muon") != "muon":
+        return [{**g, "params": [named[n] for n in names]}]
+    pat = re.compile(rowgain["match"])
+    rg = [n for n in names if pat.search(n)]
+    plain = [n for n in names if not pat.search(n)]
+    out = []
+    if plain:
+        out.append({**g, "params": [named[n] for n in plain]})
+    if rg:
+        out.append(_apply_rowgain({**g, "name": f"{g['name']}/rg", "params": [named[n] for n in rg]},
+                                  rowgain["opts"]))
+    return out
+
+def muon(model: AutoModelForCausalLM, adam_lr=1e-3, adam_beta1=0.9,adam_beta2=0.95, muon_lr=1e-2, muon_momentum=0.95, wd=0.1, adam_eps=1e-8, rowgain: dict | None = None) -> Muon:
+    named = dict(model.named_parameters())
+    muon_names = [n for n, p in model.named_parameters() if p.ndim >= 2 and "embed" not in n]
     adam_params = [p for n, p in model.named_parameters() if p.ndim < 2 or "embed" in n]
 
-    groups = [
-        {"name": "muon", "params": muon_params, "algorithm": "muon",
-         "lr": muon_lr, "momentum": muon_momentum, "wd": wd},
-        {"name": "adam", "params": adam_params, "algorithm": "adamw",
-         "lr": adam_lr, "betas": (adam_beta1, adam_beta2), "eps": adam_eps, "wd": wd},
-    ]
-    return DistributedMuon(groups, muon_params)
+    groups = _split_rowgain({"name": "muon", "algorithm": "muon", "lr": muon_lr,
+                             "momentum": muon_momentum, "wd": wd},
+                            muon_names, named, rowgain)
+    groups.append({"name": "adam", "params": adam_params, "algorithm": "adamw",
+                   "lr": adam_lr, "betas": (adam_beta1, adam_beta2), "eps": adam_eps, "wd": wd})
+    return DistributedMuon(groups, [named[n] for n in muon_names])
 
-def muon_from_specs(model, specs: list[dict]) -> DistributedMuon:
+def muon_from_specs(model, specs: list[dict], rowgain: dict | None = None) -> DistributedMuon:
     """Build DistributedMuon from hparams.resolve_groups() output. model is the DDP wrapper."""
     named = dict(model.module.named_parameters())
     groups = []
     for s in specs:
         g = {k: v for k, v in s.items() if k != "param_names"}
-        g["params"] = [named[n] for n in s["param_names"]]
-        groups.append(g)
+        groups += _split_rowgain(g, s["param_names"], named, rowgain)
     muon_names = {n for s in specs if s["algorithm"] == "muon" for n in s["param_names"]}
-    all_muon = [p for n, p in model.module.named_parameters() if n in muon_names]  # model order
+    all_muon = [p for n, p in model.module.named_parameters() if n in muon_names]
     return DistributedMuon(groups, all_muon)
 
 def soap(model: AutoModelForCausalLM, lr=3e-3, beta1=0.95, beta2=0.95, shampoo_beta=0.95, weight_decay=0.1, precondition_frequency=10, max_precond_dim=10000) -> SOAP:
@@ -312,4 +335,58 @@ class SOAP(Optimizer):
 
         return loss
 
-    
+@register_muon_algorithm
+class MuonRowGain(MuonAlgorithm):
+    """Muon with a direction-only step per row, plus a per-row Adam step on row length."""
+
+    name = "muon_rowgain"
+    options = {"rg_a": 1.0, "rg_lr0": 1.0, "rg_beta1": 0.9, "rg_beta2": 0.95, "rg_eps": 1e-12}
+    state_spec = {
+        "momentum_buffer": BufferSpec(like="grad", signed=True), # store muon momentum
+        "rg_m": BufferSpec(like="grad_rows", signed=True),    # m_i, Adam first moment
+        "rg_v": BufferSpec(like="grad_rows", signed=False),   # v_i, Adam second moment
+        "rg_t": BufferSpec(like="grad_rows", signed=False),   # tau (update() doesn't get state["step"])
+    }
+
+    def update(self, param, grad, state, lr_ratio, *, lr, weight_decay, cautious_wd,
+               momentum, nesterov, maximize, ns_steps, orthogonalization_strategy,
+               split_sizes, rg_a, rg_lr0, rg_beta1, rg_beta2, rg_eps, **opts):
+
+        if maximize:
+            grad = -grad
+
+        g = grad.float()
+        W = param.float().view_as(g)
+
+        # Muon step
+        buffer = state["momentum_buffer"]
+        buffer_new = buffer.float() * momentum + g
+        buffer.copy_(buffer_new)
+        direction = g + momentum * buffer_new if nesterov else buffer_new
+        O = orthogonalize_single(direction, ns_steps=ns_steps, strategy=orthogonalization_strategy, split_sizes=split_sizes)
+        eta = lr_ratio * lr
+
+        # Apply muon step, take direction only step
+        r = W.norm(dim=-1, keepdim=True)
+        Wt = W - eta * O
+        Wt = Wt * (r / Wt.norm(dim=-1, keepdim=True).clamp(min=1e-12))
+
+        # Per-row langth learning, Adam step
+        gamma = (g * W).sum(dim=-1, keepdim=True) / r.clamp(min=1e-12) # radio gradient
+        t = state["rg_t"] + 1
+        m = torch.lerp(state["rg_m"], gamma, 1 - rg_beta1)
+        v= torch.lerp(state["rg_v"], gamma * gamma, 1 - rg_beta2)
+        state["rg_t"].copy_(t); state["rg_m"].copy_(m); state["rg_v"].copy_(v)
+
+        m_hat = state["rg_m"] / (1 - rg_beta1 ** t)
+        v_hat = state["rg_v"] / (1 - rg_beta2 ** t)
+
+        # scale row length
+        Wt = Wt * (1 - rg_a * (lr / rg_lr0) * m_hat / (v_hat.sqrt() + rg_eps))
+
+        # cautious weight decay
+        if weight_decay != 0:
+            mask = (O * W) > 0 if cautious_wd else 1.0
+            Wt = Wt * (1 - weight_decay * eta * mask)
+
+        param.copy_(Wt.view_as(param))

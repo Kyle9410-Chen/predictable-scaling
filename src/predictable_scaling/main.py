@@ -65,6 +65,10 @@ def get_args():
     p.add_argument("--adam_beta2", type=float, default=0.999)
     p.add_argument("--wd", type=float, default=0.1)
     p.add_argument("--adam_eps", type=float, default=1e-8)
+    p.add_argument("--rowgain-match", type=str, default="", help="regex on parameter names; matching Muon params use row-gain (e.g. 'mlp\\.' or '.')")
+    p.add_argument("--rowgain-a", type=float, default=1.0)
+    p.add_argument("--rowgain-beta1", type=float, default=0.9)
+    p.add_argument("--rowgain-beta2", type=float, default=0.95)
     p.add_argument("--scale", type=str, default="150M")
     p.add_argument("--save-dir", type=str, default="models")
     p.add_argument("--profile", action="store_true")
@@ -123,6 +127,13 @@ def main():
             paloma_eval_small = PalomaEval(model.module, tokenizer, dist_info, docs_per_source=256)
 
         hp_specs = None
+        rowgain = None
+        if args.rowgain_match is not None:
+            if args.opt != "muon":
+                raise ValueError("--rowgain-match needs --opt muon")
+            rowgain = {"match": args.rowgain_match,
+                       "opts": {"rg_a": args.rowgain_a, "rg_beta1": args.rowgain_beta1,
+                                "rg_beta2": args.rowgain_beta2}}
         if args.hp_config:
             if args.opt not in ("muon", "soap-muon"):
                 raise ValueError("--hp-config is only supported with --opt muon or soap-muon")
@@ -132,20 +143,23 @@ def main():
             if args.opt == "soap-muon":
                 opt = soap_muon_from_specs(model, hp_specs, soap_hp)
             else:
-                opt = muon_from_specs(model, hp_specs)
+                opt = muon_from_specs(model, hp_specs, rowgain=rowgain)
             if dist_info.is_main:
                 for name, hp in describe(hp_specs).items():
                     print(f"hp group {name}: {hp}")
         elif args.hp:
             raise ValueError("--hp needs --hp-config")
         elif args.opt == "muon":
-            opt = muon(model, adam_lr=args.adam_lr, adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2, muon_lr=args.muon_lr, muon_momentum=args.muon_momentum, wd=args.wd, adam_eps=args.adam_eps)
+            opt = muon(model, adam_lr=args.adam_lr, adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2, muon_lr=args.muon_lr, muon_momentum=args.muon_momentum, wd=args.wd, adam_eps=args.adam_eps, rowgain=rowgain)
         elif args.opt == "soap":
             opt = soap(model, lr=args.soap_lr)
         elif args.opt == "soap-muon":
             opt = soap_muon(model, shampoo_beta=0.95, adam_lr=args.adam_lr, adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2, muon_lr=args.muon_lr, muon_momentum=args.muon_momentum, wd=args.wd)
         else:
             raise ValueError(f"Unknown optimizer {args.opt}")
+
+        if args.opt == "muon" and dist_info.is_main:
+            print([(g["name"], g["algorithm"], len(g["params"])) for g in opt.param_groups])
         
         start_state, skip, progress = None, None, None
         if src:
