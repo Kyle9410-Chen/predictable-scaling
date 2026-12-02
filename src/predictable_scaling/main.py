@@ -20,7 +20,7 @@ from predictable_scaling.model import build_model, save_model, predefined_scales
 from predictable_scaling.train import train, LogConfig, BranchConfig, CkptConfig
 from predictable_scaling.scheduler import TokenLRScheduler, cosine_shape, wsd_shape, power_cool_shape
 from predictable_scaling.checkpoint import load_model_weights, load_train_state
-from predictable_scaling.eval import PalomaEval
+from predictable_scaling.eval import PalomaEval, SuiteEval
 
 @dataclass(frozen=True)
 class DistInfo:
@@ -65,10 +65,11 @@ def get_args():
     p.add_argument("--adam_beta2", type=float, default=0.999)
     p.add_argument("--wd", type=float, default=0.1)
     p.add_argument("--adam_eps", type=float, default=1e-8)
-    p.add_argument("--rowgain-match", type=str, default="", help="regex on parameter names; matching Muon params use row-gain (e.g. 'mlp\\.' or '.')")
-    p.add_argument("--rowgain-a", type=float, default=1.0)
-    p.add_argument("--rowgain-beta1", type=float, default=0.9)
-    p.add_argument("--rowgain-beta2", type=float, default=0.95)
+    p.add_argument("--rowgain-match", type=str, default=None, help="regex on parameter names; matching Muon params use row-gain (e.g. 'mlp\\.' or '.')")
+    p.add_argument("--rowgain-a", type=float, default=0.02)
+    p.add_argument("--rowgain-beta1", type=float, default=0.99)
+    p.add_argument("--rowgain-beta2", type=float, default=0.99)
+    p.add_argument("--rowgain-start", type=int, default=0) # optimizer steps before row-gain kicks in
     p.add_argument("--scale", type=str, default="150M")
     p.add_argument("--save-dir", type=str, default="models")
     p.add_argument("--profile", action="store_true")
@@ -118,13 +119,20 @@ def main():
 
         # Build Paloma scoring
         tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-1B")
-        if dist_info.is_main:
-            paloma_eval_full = PalomaEval(model.module, tokenizer, dist_info)
-            paloma_eval_small = PalomaEval(model.module, tokenizer, dist_info, docs_per_source=256)
+        def build_evals():
+            return (PalomaEval(model.module, tokenizer, dist_info),
+                    PalomaEval(model.module, tokenizer, dist_info, docs_per_source=256),
+                    SuiteEval(model.module, tokenizer, dist_info),
+                    SuiteEval(model.module, tokenizer, dist_info, docs_per_task=100))
+
+        if dist_info.is_main:   # main downloads/caches datasets first
+            paloma_eval_full, paloma_eval_small, suite_eval_full, suite_eval_small = build_evals()
         dist.barrier()
         if not dist_info.is_main:
-            paloma_eval_full = PalomaEval(model.module, tokenizer, dist_info)
-            paloma_eval_small = PalomaEval(model.module, tokenizer, dist_info, docs_per_source=256)
+            paloma_eval_full, paloma_eval_small, suite_eval_full, suite_eval_small = build_evals()
+
+        def eval_small():
+            return {**paloma_eval_small(), **suite_eval_small()}
 
         hp_specs = None
         rowgain = None
@@ -133,7 +141,7 @@ def main():
                 raise ValueError("--rowgain-match needs --opt muon")
             rowgain = {"match": args.rowgain_match,
                        "opts": {"rg_a": args.rowgain_a, "rg_beta1": args.rowgain_beta1,
-                                "rg_beta2": args.rowgain_beta2}}
+                                "rg_beta2": args.rowgain_beta2, "rg_start": args.rowgain_start}}
         if args.hp_config:
             if args.opt not in ("muon", "soap-muon"):
                 raise ValueError("--hp-config is only supported with --opt muon or soap-muon")
@@ -219,7 +227,7 @@ def main():
                 config=run_config,
                 profile=args.profile
                 ),
-            eval_score_fn=paloma_eval_small,
+            eval_score_fn=eval_small,
             branch_config=branch_config,
             ckpt_config=ckpt_config,
             flops_per_token=flops_per_token,
@@ -233,13 +241,13 @@ def main():
 
         # paloma eval
         eval_start = time.perf_counter()
-        scores = paloma_eval_full()
+        scores = suite_eval_full()
         eval_end = time.perf_counter()
         if dist_info.is_main:
             wandb.log(scores)
-            wandb.log({"eval/paloma_eval_seconds": eval_end - eval_start})
-            wandb.summary["paloma_bpb"] = scores["eval/paloma_bpb"]
-            wandb.summary["paloma_ppl"] = scores["eval/paloma_bpb"] # The OJ read `paloma_ppl`, which is wrong, but just do it.
+            wandb.log({"eval/suite_eval_seconds": eval_end - eval_start})
+            for k, v in scores.items():
+                wandb.summary[k.removeprefix("eval/")] = v   # e.g. summary["suites/mmlu"]
 
     except BaseException:
         traceback.print_exc()

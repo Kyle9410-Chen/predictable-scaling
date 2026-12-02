@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 class LogConfig:
     def __init__(self, name, log_every: int=10,eval_every: int=100, tags: list[str]=["baseline"], config: dict=None, profile=False):
-        self.project = "lab7-data-curation"
+        self.project = "lab8"
         self.name = name
         self.log_every = log_every
         self.eval_every = eval_every
@@ -268,7 +268,7 @@ def train(
             last_time = last_time + (eval_end - eval_start) # leave the eval time out of tokens/sec calculation
             if dist_info.is_main:
                 wandb.log(scores, step=step)
-                wandb.log({"eval/paloma_eval_seconds": eval_end - eval_start}, step=step) # the score function is paloma in our case
+                wandb.log({"eval/suite_eval_seconds": eval_end - eval_start}, step=step) # the score function is paloma in our case
 
         if tokens_seen >= max_tokens:
             break

@@ -6,6 +6,8 @@ import torch.distributed as dist
 
 from flock.eval.model import ScoringModel
 from flock.eval.tasks import SUITES
+from flock.eval.run import PreparedMultipleChoice, score_prepared
+from flock.eval.tasks.suite import by_name
 
 
 @torch.no_grad()
@@ -84,3 +86,48 @@ class PalomaEval:
         out["eval/paloma_bpb"] = sum(out.values()) / len(out)
         out["eval/paloma_ppl"] = math.exp(min((-t[:, 0].sum() / t[:, 1].sum()).item(), 700))
         return out
+
+class SuiteEval:
+    """flock multiple-choice suites on the in-memory model; whole tasks split across ranks."""
+
+    def __init__(self, hf_model, tokenizer, dist_info, suites=("base_easy:qa_rc",),
+                 docs_per_task=None, batch_tokens=32768):
+        self.rank, self.world = dist_info.rank, dist_info.world_size
+        roots = [SUITES[n] for n in suites]
+        # every suite reached (members before parents), and every task once
+        self.suites = list(by_name(s for r in roots for s in r.suites).values())
+        tasks = list(by_name(t for r in roots for t in r.tasks).values())
+        self.scorer = ScoringModel(hf_model, tokenizer, name="suites", batch_tokens=batch_tokens)
+
+        # load + subsample every task on every rank (deterministic), so the split agrees
+        loaded = []
+        for task in tasks:
+            docs, shots = task.load()
+            if docs_per_task is not None and len(docs) > docs_per_task:
+                docs = random.Random(0).sample(docs, docs_per_task)
+            reqs = task.requests(docs, shots)
+            cost = sum(len(r.context) + len(r.continuation) for r in reqs.requests)
+            loaded.append((cost, task, reqs))
+
+        # greedy longest-first: give each task to the least-loaded rank
+        load = [0] * self.world
+        self.mine = []
+        for cost, task, reqs in sorted(loaded, key=lambda x: -x[0]):
+            r = load.index(min(load))
+            load[r] += cost
+            if r == self.rank:   # tokenize only what this rank scores
+                self.mine.append(PreparedMultipleChoice(
+                    task=task, limit=docs_per_task, tokenizer=self.scorer.tokenizer,
+                    add_bos=self.scorer.add_bos, requests=reqs,
+                    encoded=tuple(self.scorer.encode_requests(reqs.requests))))
+
+    def __call__(self):
+        with torch.compiler.set_stance("force_eager"), torch.autocast("cuda", dtype=torch.bfloat16):
+            local = {p.task.name: score_prepared(self.scorer, p).metrics for p in self.mine}
+        if dist.is_initialized() and self.world > 1:
+            gathered = [None] * self.world
+            dist.all_gather_object(gathered, local)
+            metrics = {k: v for d in gathered for k, v in d.items()}
+        else:
+            metrics = local
+        return {f"eval/suites/{s.name}": s.score(metrics) for s in self.suites if s.scored}

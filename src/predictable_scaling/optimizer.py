@@ -340,31 +340,43 @@ class MuonRowGain(MuonAlgorithm):
     """Muon with a direction-only step per row, plus a per-row Adam step on row length."""
 
     name = "muon_rowgain"
-    options = {"rg_a": 1.0, "rg_lr0": 1.0, "rg_beta1": 0.9, "rg_beta2": 0.95, "rg_eps": 1e-12}
+    options = {"rg_a": 1.0, "rg_lr0": 1.0, "rg_beta1": 0.9, "rg_beta2": 0.95, "rg_eps": 1e-12, "rg_start": 0}
     state_spec = {
         "momentum_buffer": BufferSpec(like="grad", signed=True), # store muon momentum
         "rg_m": BufferSpec(like="grad_rows", signed=True),    # m_i, Adam first moment
         "rg_v": BufferSpec(like="grad_rows", signed=False),   # v_i, Adam second moment
         "rg_t": BufferSpec(like="grad_rows", signed=False),   # tau (update() doesn't get state["step"])
+        "rg_step": BufferSpec(like="grad_rows", signed=False),
     }
 
     def update(self, param, grad, state, lr_ratio, *, lr, weight_decay, cautious_wd,
                momentum, nesterov, maximize, ns_steps, orthogonalization_strategy,
-               split_sizes, rg_a, rg_lr0, rg_beta1, rg_beta2, rg_eps, **opts):
-
+               split_sizes, rg_a, rg_lr0, rg_beta1, rg_beta2, rg_eps, rg_start, **opts):
         if maximize:
             grad = -grad
 
         g = grad.float()
         W = param.float().view_as(g)
 
-        # Muon step
+        # step counter; `active` is [rows, 1] bool, identical across rows
+        step = state["rg_step"] + 1
+        state["rg_step"].copy_(step)
+        active = step > rg_start
+
+        # shared Muon direction
         buffer = state["momentum_buffer"]
         buffer_new = buffer.float() * momentum + g
         buffer.copy_(buffer_new)
         direction = g + momentum * buffer_new if nesterov else buffer_new
-        O = orthogonalize_single(direction, ns_steps=ns_steps, strategy=orthogonalization_strategy, split_sizes=split_sizes)
+        O = orthogonalize_single(direction, ns_steps=ns_steps, strategy=orthogonalization_strategy,
+                                 split_sizes=split_sizes).view_as(W)
         eta = lr_ratio * lr
+
+        # --- plain Muon (same as muonium's reference) ---
+        u = O
+        if weight_decay != 0:
+            u = O + weight_decay * W * ((O * W) > 0) if cautious_wd else O + weight_decay * W
+        W_plain = W - eta * u
 
         # Apply muon step, take direction only step
         r = W.norm(dim=-1, keepdim=True)
@@ -373,20 +385,15 @@ class MuonRowGain(MuonAlgorithm):
 
         # Per-row langth learning, Adam step
         gamma = (g * W).sum(dim=-1, keepdim=True) / r.clamp(min=1e-12) # radio gradient
-        t = state["rg_t"] + 1
-        m = torch.lerp(state["rg_m"], gamma, 1 - rg_beta1)
-        v= torch.lerp(state["rg_v"], gamma * gamma, 1 - rg_beta2)
+        t = state["rg_t"] + active.float()
+        m = torch.where(active, torch.lerp(state["rg_m"], gamma, 1 - rg_beta1), state["rg_m"])
+        v = torch.where(active, torch.lerp(state["rg_v"], gamma * gamma, 1 - rg_beta2), state["rg_v"])
         state["rg_t"].copy_(t); state["rg_m"].copy_(m); state["rg_v"].copy_(v)
 
-        m_hat = state["rg_m"] / (1 - rg_beta1 ** t)
-        v_hat = state["rg_v"] / (1 - rg_beta2 ** t)
+        t_c = t.clamp(min=1)
+        m_hat = m / (1 - rg_beta1 ** t_c)
+        v_hat = v / (1 - rg_beta2 ** t_c)
 
         # scale row length
         Wt = Wt * (1 - rg_a * (lr / rg_lr0) * m_hat / (v_hat.sqrt() + rg_eps))
-
-        # cautious weight decay
-        if weight_decay != 0:
-            mask = (O * W) > 0 if cautious_wd else 1.0
-            Wt = Wt * (1 - weight_decay * eta * mask)
-
-        param.copy_(Wt.view_as(param))
+        param.copy_(torch.where(active, Wt, W_plain).view_as(param))
