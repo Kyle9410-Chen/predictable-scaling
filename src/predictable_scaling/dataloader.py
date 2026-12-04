@@ -13,7 +13,7 @@ class SequentialLanceDataset(IterableDataset):
     def __init__(self, uri, rank, world_size, version=1, column="text", 
                  buffer_size=4096, seed=0, read_batch_size=256, split="train", 
                  num_eval_fragment=2, eval_rows=2048, skip: dict[int, int] | None = None,
-                 shuffle: bool=True, block_rows: int=0, prefetch: int=2):
+                 shuffle: bool=True, block_rows: int=0, prefetch: int=2, reverse: bool=False):
         if split not in ("train", "eval"):
             raise ValueError("split must be train or eval")
         
@@ -32,6 +32,7 @@ class SequentialLanceDataset(IterableDataset):
         self.shuffle = shuffle
         self.block_rows = block_rows # > 0: global block shuffle instead of per-fragment streaming
         self.prefetch = prefetch     # blocks read ahead per worker in block mode
+        self.reverse = reverse
 
     def _read_block(self, fragment, offset, budget_s=25 * 60):
         """One contiguous block; S3 has had ~25 min windows of 404/connection errors, so keep
@@ -60,7 +61,10 @@ class SequentialLanceDataset(IterableDataset):
         frag_of = torch.repeat_interleave(torch.arange(len(frags)), nblk)
         offset = torch.cat([torch.arange(n) * B for n in nblk.tolist()])
         g = torch.Generator().manual_seed(self.seed)
-        order = torch.randperm(len(frag_of), generator=g)[shard::num_shards].tolist()
+        perm = torch.randperm(len(frag_of), generator=g)
+        if self.reverse:             # same permutation, read from the far end: disjoint from the forward run
+            perm = perm.flip(0)
+        order = perm[shard::num_shards].tolist()
 
         def read(b):
             return self._read_block(frags[frag_of[b]], int(offset[b]))
@@ -208,7 +212,7 @@ def packed_collate(items):
     }
 
 def load_dataset(uri: str, rank: int, world_size: int, split: str="train", workers: int=8, batch_size=4, seq_len=8192, skip: dict[int, int] = None,
-                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True, block_rows=0) -> DataLoader:
+                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True, block_rows=0, reverse=False) -> DataLoader:
     s3.get_process(read_only=True)
 
     tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-1B")
@@ -228,6 +232,7 @@ def load_dataset(uri: str, rank: int, world_size: int, split: str="train", worke
                 eval_rows=eval_rows,
                 version=version,
                 shuffle=shuffle,
+                reverse=reverse,
             )
         rows = list(ds)
         sampler = DistributedSampler(rows, num_replicas=world_size, rank=rank, shuffle=False)
@@ -253,7 +258,8 @@ def load_dataset(uri: str, rank: int, world_size: int, split: str="train", worke
                 eval_rows=eval_rows,
                 version=version,
                 shuffle=shuffle,
-                block_rows=block_rows
+                block_rows=block_rows,
+                reverse=reverse
             )
 
         ds = PackedDataset(base, tokenizer, seq_len)
