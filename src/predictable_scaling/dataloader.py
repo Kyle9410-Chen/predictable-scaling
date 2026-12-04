@@ -1,6 +1,9 @@
 import lance
 import random
+import time
 import torch
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from torch.utils.data import DataLoader, DistributedSampler, IterableDataset, get_worker_info
 from flock.hub import s3
 from transformers import AutoTokenizer
@@ -10,7 +13,7 @@ class SequentialLanceDataset(IterableDataset):
     def __init__(self, uri, rank, world_size, version=1, column="text", 
                  buffer_size=4096, seed=0, read_batch_size=256, split="train", 
                  num_eval_fragment=2, eval_rows=2048, skip: dict[int, int] | None = None,
-                 shuffle: bool=True):
+                 shuffle: bool=True, block_rows: int=0, prefetch: int=2):
         if split not in ("train", "eval"):
             raise ValueError("split must be train or eval")
         
@@ -25,8 +28,52 @@ class SequentialLanceDataset(IterableDataset):
         self.split: str = split
         self.num_eval_fragment: int = num_eval_fragment
         self.eval_rows: int = eval_rows
-        self.skip = skip # a dictionary of [shard: how many fragment to skip]
+        self.skip = skip # a dictionary of [shard: how many fragment (or block, with block_rows) to skip]
         self.shuffle = shuffle
+        self.block_rows = block_rows # > 0: global block shuffle instead of per-fragment streaming
+        self.prefetch = prefetch     # blocks read ahead per worker in block mode
+
+    def _read_block(self, fragment, offset, budget_s=25 * 60):
+        """One contiguous block; S3 has had ~25 min windows of 404/connection errors, so keep
+        retrying for up to budget_s (must stay under the 30 min NCCL timeout in main.py)."""
+        start, attempt = time.monotonic(), 0
+        while True:
+            try:
+                t = fragment.to_table(columns=[self.column], offset=offset, limit=self.block_rows)
+                return t.column(0).to_pylist()
+            except (OSError, ValueError) as e:
+                waited = time.monotonic() - start
+                if waited > budget_s:
+                    raise
+                print(f"[data] block read failed ({type(e).__name__}), retry {attempt} after {waited:.0f}s", flush=True)
+                time.sleep(min(60, 5 * 2 ** attempt))
+                attempt += 1
+
+    def _blocks(self, frags, shard, num_shards):
+        """Global block shuffle. Every fragment is cut into block_rows-row blocks, all blocks are
+        permuted once with the same seed on every worker, and dealt round-robin to the shards.
+        A fragment is one source file (one CC dump), so this mixes many files at any moment
+        instead of streaming one file per shard."""
+        B = self.block_rows
+        sizes = torch.tensor([f.metadata.physical_rows for f in frags]) # manifest only, no IO
+        nblk = (sizes + B - 1) // B
+        frag_of = torch.repeat_interleave(torch.arange(len(frags)), nblk)
+        offset = torch.cat([torch.arange(n) * B for n in nblk.tolist()])
+        g = torch.Generator().manual_seed(self.seed)
+        order = torch.randperm(len(frag_of), generator=g)[shard::num_shards].tolist()
+
+        def read(b):
+            return self._read_block(frags[frag_of[b]], int(offset[b]))
+
+        todo = iter(range((self.skip or {}).get(shard, 0), len(order)))
+        with ThreadPoolExecutor(self.prefetch) as ex:
+            pending = deque((i, ex.submit(read, order[i])) for i in islice(todo, self.prefetch))
+            while pending:
+                i, fut = pending.popleft()
+                if (j := next(todo, None)) is not None:
+                    pending.append((j, ex.submit(read, order[j])))
+                for text in fut.result():
+                    yield {self.column: text, "_frag": i} # block index in this shard's list; resume skips by it
 
     def _read(self, fragments):
         for fragment in fragments:
@@ -39,7 +86,9 @@ class SequentialLanceDataset(IterableDataset):
         if self.shuffle:
             random.Random(self.seed).shuffle(fragments)
 
-        if self.split == "train":
+        if self.split == "train" and self.shuffle and self.block_rows > 0:
+            yield from self._blocks(fragments[self.num_eval_fragment:], shard, num_shards)
+        elif self.split == "train":
             frags = fragments[self.num_eval_fragment:][shard::num_shards]
             start = (self.skip or {}).get(shard, 0)
             for i in range(start, len(frags)):
@@ -159,7 +208,7 @@ def packed_collate(items):
     }
 
 def load_dataset(uri: str, rank: int, world_size: int, split: str="train", workers: int=8, batch_size=4, seq_len=8192, skip: dict[int, int] = None,
-                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True) -> DataLoader:
+                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True, block_rows=0) -> DataLoader:
     s3.get_process(read_only=True)
 
     tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-1B")
@@ -203,7 +252,8 @@ def load_dataset(uri: str, rank: int, world_size: int, split: str="train", worke
                 num_eval_fragment=num_eval_fragment,
                 eval_rows=eval_rows,
                 version=version,
-                shuffle=shuffle
+                shuffle=shuffle,
+                block_rows=block_rows
             )
 
         ds = PackedDataset(base, tokenizer, seq_len)
