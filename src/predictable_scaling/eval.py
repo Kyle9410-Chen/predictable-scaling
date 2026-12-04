@@ -4,10 +4,11 @@ import random
 import torch
 import torch.distributed as dist
 
+from flock.eval.metrics import multiple_choice
 from flock.eval.model import ScoringModel
 from flock.eval.tasks import SUITES
 from flock.eval.run import PreparedMultipleChoice, score_prepared
-from flock.eval.tasks.suite import by_name
+from flock.eval.tasks.suite import by_name, Suite
 
 
 @torch.no_grad()
@@ -87,6 +88,35 @@ class PalomaEval:
         out["eval/paloma_ppl"] = math.exp(min((-t[:, 0].sum() / t[:, 1].sum()).item(), 700))
         return out
 
+EXTRA_NORMS = ("raw", "per_char")   # DataDecide reports both
+
+def _task_metrics(scorer, p):
+    """flock's metrics for one task, plus correct / normalized prob and margin."""
+    s = p.requests.choice_scores(scorer.loglikelihood(p.requests.requests, p.encoded))
+    out = {k: v.mean().item() for k, v in multiple_choice(s).items()
+           if k in p.task.reported_metrics}
+    if s.valid.sum(1).min() < 2:            # gold-only task (e.g. lambada): no choices to compare
+        return out
+    g = s.gold[:, None]
+    for norm in EXTRA_NORMS:
+        lp = s.logprob if norm == "raw" else s.logprob / s.num_chars.clamp(min=1)
+        lp = lp.masked_fill(~s.valid, float("-inf"))
+        p_gold = lp.gather(1, g).squeeze(1).exp()
+        p_wrong = lp.scatter(1, g, float("-inf")).max(1).values.exp()
+        out[f"correct_prob_{norm}"] = p_gold.mean().item()
+        out[f"norm_correct_prob_{norm}"] = lp.softmax(1).gather(1, g).mean().item()  # stable p_gold / Σp
+        out[f"margin_{norm}"] = (p_gold - p_wrong).mean().item()
+    return out
+
+def _suite_mean(s, metrics, key):
+    """Unweighted mean over members, the same weighting as Suite.score, for any metric.
+    A member without the metric (e.g. acc_uncond on non-PMI tasks) is left out;
+    the metric is dropped if most members lack it."""
+    vals = [_suite_mean(m, metrics, key) if isinstance(m, Suite) else metrics[m.name].get(key)
+            for m in s.members]
+    have = [v for v in vals if v is not None]
+    return sum(have) / len(have) if len(have) * 2 >= len(vals) else None
+
 class SuiteEval:
     """flock multiple-choice suites on the in-memory model; whole tasks split across ranks."""
 
@@ -123,11 +153,21 @@ class SuiteEval:
 
     def __call__(self):
         with torch.compiler.set_stance("force_eager"), torch.autocast("cuda", dtype=torch.bfloat16):
-            local = {p.task.name: score_prepared(self.scorer, p).metrics for p in self.mine}
+            local = {p.task.name: _task_metrics(self.scorer, p) for p in self.mine}
         if dist.is_initialized() and self.world > 1:
             gathered = [None] * self.world
             dist.all_gather_object(gathered, local)
             metrics = {k: v for d in gathered for k, v in d.items()}
         else:
             metrics = local
-        return {f"eval/suites/{s.name}": s.score(metrics) for s in self.suites if s.scored}
+
+        keys = sorted({k for m in metrics.values() for k in m})
+        out = {}
+        for s in self.suites:
+            if not s.scored:
+                continue
+            out[f"eval/suites/{s.name}"] = s.score(metrics)      # same headline number as before
+            for k in keys:
+                if (v := _suite_mean(s, metrics, k)) is not None:
+                    out[f"eval/suites/{s.name}/{k}"] = v
+        return out
