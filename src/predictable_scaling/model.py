@@ -1,6 +1,9 @@
-from transformers import AutoTokenizer, LlamaConfig, AutoModelForCausalLM
+from transformers import AutoTokenizer, LlamaConfig, AutoModelForCausalLM, Gemma4TextConfig
 import torch.distributed as dist
 from liger_kernel.transformers import apply_liger_kernel_to_llama
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, slice_logits_to_keep
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 
 """
 Requested budget	Layers (L)  Hidden (d)	MLP (m)	Query heads	KV heads	Actual parameters
@@ -62,6 +65,9 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
     else:
         raise ValueError("Invalid scale: " + str(scale))
 
+    if isinstance(cfg, Gemma4ScaleConfig):
+        return build_gemma4(cfg, attn_impl)
+
     config = LlamaConfig(
         vocab_size=128256,
         hidden_size=cfg.hidden_size,
@@ -95,6 +101,98 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
                             cross_entropy=False, fused_linear_cross_entropy=True)
 
     return AutoModelForCausalLM.from_config(config, attn_implementation=attn_impl)
+
+class Gemma4ScaleConfig(ModelScaleConfig):
+    """Text-only Gemma 4: 5:1 sliding/global, QK-norm, sandwich norms, no MoE/KV-sharing."""
+    def __init__(self, layers, hidden_size, mlp, heads, kv_heads,
+                 global_head_dim=128, sliding_window=512, pattern=6, ple_dim=256):
+        super().__init__(layers, hidden_size, mlp, heads, kv_heads)
+        self.global_head_dim = global_head_dim
+        self.sliding_window = sliding_window
+        self.ple_dim = ple_dim
+        self.layer_types = ["sliding_attention" if (i + 1) % pattern else "full_attention"
+                            for i in range(layers)]
+        self.layer_types[-1] = "full_attention"  # Gemma4 forces this
+    
+    def _layer_params(self, hd):
+        d, p = self.hidden_size, self.ple_dim
+        attn = d * hd * (2 * self.heads + 2 * self.kv_heads)
+        ple = (2 * d * p + d) if p else 0           # per_layer_input_gate, per_layer_projection, post norm
+        return attn + 2 * hd + 3 * d * self.mlp + 4 * d + ple
+
+    def ple_table_params(self):                     # lookup only: memory, no matmul FLOPs
+        return self.VOCAB_SIZE * self.layers * self.ple_dim
+
+    def total_params(self):
+        """'Effective' params (excludes the PLE lookup table), used for 6N."""
+        n_glob = self.layer_types.count("full_attention")
+        n_slide = self.layers - n_glob
+        d, p = self.hidden_size, self.ple_dim
+        ple_global = (d * self.layers * p + p) if p else 0   # per_layer_model_projection + norm
+        return (self.VOCAB_SIZE * d
+                + n_slide * self._layer_params(self.HEAD_DIM)
+                + n_glob * self._layer_params(self.global_head_dim)
+                + d + ple_global)
+
+    def flops_per_token(self, seq_len):
+        attn = 0
+        for t in self.layer_types:
+            if t == "full_attention":
+                attn += 6 * self.heads * self.global_head_dim * seq_len
+            else:
+                attn += 6 * self.heads * self.HEAD_DIM * min(self.sliding_window, seq_len)
+        return 6 * self.total_params() + attn
+
+
+class Gemma4LigerForCausalLM(Gemma4ForCausalLM):
+    """Gemma4ForCausalLM with Liger fused linear CE (never materializes full logits)."""
+    def __init__(self, config):
+        super().__init__(config)
+        self.flce = LigerFusedLinearCrossEntropyLoss(softcap=config.final_logit_softcapping)
+
+    def forward(self, input_ids=None, labels=None, logits_to_keep=0, **kwargs):
+        h = self.model(input_ids=input_ids, **kwargs).last_hidden_state
+        if labels is None:
+            logits = self.lm_head(slice_logits_to_keep(h, logits_to_keep))
+            return CausalLMOutputWithPast(logits=logits)
+        h = h[:, :-1].reshape(-1, h.size(-1))
+        y = labels[:, 1:].reshape(-1)
+        return CausalLMOutputWithPast(loss=self.flce(self.lm_head.weight, h, y))
+
+
+predefined_scales.update({
+    "gemma4-150M": Gemma4ScaleConfig(6, 768, 3072, 12, 3),
+    "gemma4-300M": Gemma4ScaleConfig(9, 1024, 5184, 16, 4),
+    "gemma4-500M": Gemma4ScaleConfig(11, 1536, 4672, 24, 6),
+    "gemma4-750M": Gemma4ScaleConfig(13, 1792, 5888, 28, 7),
+    "gemma4-1B":   Gemma4ScaleConfig(15, 1792, 8000, 28, 7),
+}) # append gemma4 spec after the original spec list
+
+
+def build_gemma4(cfg, attn_impl):
+    config = Gemma4TextConfig(
+        vocab_size=128256,                 # keep the Llama-3 tokenizer/data
+        hidden_size=cfg.hidden_size,
+        intermediate_size=cfg.mlp,
+        num_hidden_layers=cfg.layers,
+        num_attention_heads=cfg.heads,
+        num_key_value_heads=cfg.kv_heads,
+        head_dim=cfg.HEAD_DIM,
+        global_head_dim=cfg.global_head_dim,
+        sliding_window=cfg.sliding_window,
+        layer_types=cfg.layer_types,
+        hidden_size_per_layer_input=cfg.ple_dim,     # disable PLE
+        vocab_size_per_layer_input=128256,
+        max_position_embeddings=8192,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+        initializer_range=0.02,
+        bos_token_id=128000,
+        eos_token_id=128001,
+        pad_token_id=None,
+        use_cache=False,
+    )
+    return Gemma4LigerForCausalLM._from_config(config, attn_implementation=attn_impl)
 
 def save_model(model, path):
     model.module.save_pretrained(path)
