@@ -212,7 +212,7 @@ def packed_collate(items):
     }
 
 def load_dataset(uri: str, rank: int, world_size: int, split: str="train", workers: int=8, batch_size=4, seq_len=8192, skip: dict[int, int] = None,
-                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True, block_rows=0, reverse=False) -> DataLoader:
+                num_eval_fragment=2, eval_rows=2048, version=1, shuffle=True, block_rows=0, reverse=False, seed=0) -> DataLoader:
     s3.get_process(read_only=True)
 
     tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-1B")
@@ -233,6 +233,7 @@ def load_dataset(uri: str, rank: int, world_size: int, split: str="train", worke
                 version=version,
                 shuffle=shuffle,
                 reverse=reverse,
+                seed=seed,
             )
         rows = list(ds)
         sampler = DistributedSampler(rows, num_replicas=world_size, rank=rank, shuffle=False)
@@ -259,7 +260,8 @@ def load_dataset(uri: str, rank: int, world_size: int, split: str="train", worke
                 version=version,
                 shuffle=shuffle,
                 block_rows=block_rows,
-                reverse=reverse
+                reverse=reverse,
+                seed=seed,
             )
 
         ds = PackedDataset(base, tokenizer, seq_len)

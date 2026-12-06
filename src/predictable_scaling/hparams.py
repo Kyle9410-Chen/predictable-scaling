@@ -19,7 +19,7 @@ import re
 import yaml
 
 ALLOWED = {
-    "muon": {"lr", "momentum", "wd", "nesterov"},
+    "muon": {"lr", "momentum", "wd", "nesterov", "use_cautious_wd"},
     "adamw": {"lr", "betas", "one_minus_betas", "eps", "wd"},
 }
 REQUIRED = {

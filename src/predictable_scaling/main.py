@@ -89,6 +89,7 @@ def get_args():
     p.add_argument("--block-rows", type=int, default=16,
                    help="global block shuffle: cut fragments into blocks of this many rows and permute all blocks; 0 = per-fragment streaming")
     p.add_argument("--data-reverse", action="store_true")
+    p.add_argument("--data-seed", type=int, default=0)
 
     return p.parse_args()
 
@@ -181,7 +182,7 @@ def main():
                                     batch_size=args.batch_size, seq_len=seq_len, skip=skip, version=args.dataset_version,
                                     workers=4, shuffle=not args.no_shuffle, block_rows=args.block_rows,
                                     num_eval_fragment=0 if args.no_shuffle else 2,
-                                    reverse=args.data_reverse)
+                                    reverse=args.data_reverse, seed=args.data_seed)
 
         if args.lr_scheduler == "wsd":
             shape = wsd_shape(decay_frac=args.decay_frac, min_ratio=args.lr_min_ratio)
