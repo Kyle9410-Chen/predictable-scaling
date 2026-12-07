@@ -73,6 +73,7 @@ def get_args():
     p.add_argument("--scale", type=str, default="150M")
     p.add_argument("--save-dir", type=str, default="models")
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--save-token-embed-norm", action="store_true")
 
     # per-module hyperparameters (muon / soap-muon). when set, replaces the --adam_* / --muon_* / --wd flags
     p.add_argument("--hp-config", type=str, default="") # yaml, see hparams.py
@@ -230,7 +231,9 @@ def main():
                 tags=args.tags.split(","), 
                 eval_every=args.eval_every, 
                 config=run_config,
-                profile=args.profile
+                profile=args.profile,
+                token_embed_norm=args.save_token_embed_norm,
+                metrics_dir=save_dir
                 ),
             eval_score_fn=eval_small,
             branch_config=branch_config,

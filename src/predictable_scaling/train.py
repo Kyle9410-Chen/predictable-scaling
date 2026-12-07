@@ -1,10 +1,13 @@
 from __future__ import annotations
+import os
+from pathlib import Path 
 from typing import TYPE_CHECKING
 import torch
 import wandb
 import time
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
+import numpy as np
 from predictable_scaling.scheduler import TokenLRScheduler
 from predictable_scaling.eval import eval
 from predictable_scaling.checkpoint import save_checkpoint, prune_checkpoints
@@ -15,7 +18,7 @@ if TYPE_CHECKING:
     from predictable_scaling.main import DistInfo
 
 class LogConfig:
-    def __init__(self, name, log_every: int=10,eval_every: int=100, tags: list[str]=["baseline"], config: dict=None, profile=False):
+    def __init__(self, name, log_every: int=10,eval_every: int=100, tags: list[str]=["baseline"], config: dict=None, profile=False, token_embed_norm=False, metrics_dir=""):
         self.project = "lab8"
         self.name = name
         self.log_every = log_every
@@ -23,6 +26,11 @@ class LogConfig:
         self.tags = tags
         self.config = config
         self.profile = profile
+        self.token_embed_norm = token_embed_norm
+        self.metrics_dir = metrics_dir
+
+        if token_embed_norm and metrics_dir == "":
+            raise ValueError("metrics_dir must be set if token_embed_norm is True")
 
 class CkptConfig:
     def __init__(self, ckpt_every:int = 0, keep_last: int =2, ckpt_at: tuple[int, ...]=(), save_dir: str=""):
@@ -39,6 +47,14 @@ class BranchConfig:
 def _t():
     torch.cuda.synchronize()
     return time.perf_counter()
+
+@torch.no_grad()
+def effective_rank(W: torch.Tensor) -> float:
+    """Roy & Vetterli (2007) effective rank, normalized to [0, 1] by min(v, d)
+    (Kulkarni et al. 2026, arXiv 2602.20433, Eq. 1): p_k = s_k / sum(s)."""
+    s = torch.linalg.svdvals(W.float())
+    p = s / s.sum()
+    return (torch.exp(-(p * torch.log(p + 1e-12)).sum()) / min(W.shape)).item()
 
 def train(
         model: DistributedDataParallel, 
@@ -66,6 +82,8 @@ def train(
             tags=log_config.tags,
             config=log_config.config,
             )
+        if log_config.token_embed_norm and log_config.metrics_dir:
+            os.makedirs(Path(log_config.metrics_dir) / "token_embed_norm", exist_ok=True)
     
     model.train()
 
@@ -269,6 +287,20 @@ def train(
             if dist_info.is_main:
                 wandb.log(scores, step=step)
                 wandb.log({"eval/suite_eval_seconds": eval_end - eval_start}, step=step) # the score function is paloma in our case
+
+        if dist_info.is_main and step % log_config.eval_every == 0:
+            m = model.module
+            W = m.lm_head.weight
+            g = m.model.norm.weight
+            row_norms = W.detach().float().norm(dim=1)  # (vocab,), one L2 norm per token
+            if log_config.token_embed_norm:
+                np.save(os.path.join(log_config.metrics_dir, "token_embed_norm", f"step_{step:07d}.npy"),
+                        row_norms.cpu().numpy())
+            wandb.log({
+                "train/erank_unembed": effective_rank(W),
+                "train/erank_unembed_effective": effective_rank(W * g),
+                "train/embed_l2_norm": row_norms.norm().item(),
+            }, step=step)
 
         if tokens_seen >= max_tokens:
             break
