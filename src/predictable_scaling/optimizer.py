@@ -89,16 +89,18 @@ def _split_rowgain(g: dict, names: list[str], named: dict, rowgain: dict | None)
                                   rowgain["opts"]))
     return out
 
-def muon(model: AutoModelForCausalLM, adam_lr=1e-3, adam_beta1=0.9,adam_beta2=0.95, muon_lr=1e-2, muon_momentum=0.95, wd=0.1, adam_eps=1e-8, rowgain: dict | None = None) -> Muon:
+def muon(model: AutoModelForCausalLM, adam_lr=1e-3, adam_beta1=0.9,adam_beta2=0.95, muon_lr=1e-2, muon_momentum=0.95, wd=0.1, adam_eps=1e-8, rowgain: dict | None = None, embed_wd=0.0) -> Muon:
     named = dict(model.named_parameters())
     muon_names = [n for n, p in model.named_parameters() if p.ndim >= 2 and "embed" not in n]
-    adam_params = [p for n, p in model.named_parameters() if p.ndim < 2 or "embed" in n]
+    adam_params = [p for n, p in model.named_parameters() if p.ndim < 2]
+    embedding_params = [p for n, p in model.named_parameters() if "embed" in n]
 
     groups = _split_rowgain({"name": "muon", "algorithm": "muon", "lr": muon_lr,
                              "momentum": muon_momentum, "wd": wd},
                             muon_names, named, rowgain)
     groups.append({"name": "adam", "params": adam_params, "algorithm": "adamw",
                    "lr": adam_lr, "betas": (adam_beta1, adam_beta2), "eps": adam_eps, "wd": wd})
+    groups.append({"name": "embed", "params": embedding_params, "algorithm": "adamw", "lr": adam_lr, "betas": (adam_beta1, adam_beta2), "eps": adam_eps, "wd": embed_wd})
     return DistributedMuon(groups, [named[n] for n in muon_names])
 
 def muon_from_specs(model, specs: list[dict], rowgain: dict | None = None) -> DistributedMuon:
@@ -135,11 +137,13 @@ def soap(model: AutoModelForCausalLM, lr=3e-3, beta1=0.95, beta2=0.95, shampoo_b
 
 def soap_muon(model: AutoModelForCausalLM, shampoo_beta=0.95, adam_lr=1e-3, adam_beta1=0.9, adam_beta2=0.95, muon_lr=1e-2, muon_momentum=0.95, wd=0.1):
     muon_params = [p for n, p in model.named_parameters() if p.ndim >= 2 and "embed" not in n]
-    adam_params = [p for n, p in model.named_parameters() if p.ndim < 2 or "embed" in n]
+    adam_params = [p for n, p in model.named_parameters() if p.ndim < 2]
+    embedding_params = [p for n, p in model.named_parameters() if "embed" in n]
 
     inner = Muon([
             {"params": muon_params, "lr": muon_lr},
             {"params": adam_params, "algorithm": "adamw", "lr": adam_lr, "betas": (adam_beta1, adam_beta2)},
+            {"params": embedding_params, "algorithm": "adamw", "lr": adam_lr, "betas": (adam_beta1, adam_beta2)},
             ],
             wd=wd,
             momentum=muon_momentum

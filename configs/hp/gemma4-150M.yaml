@@ -10,6 +10,6 @@ groups:
   qk_norm:     {match: 'self_attn\.(q|k)_norm', algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}
   mlp_up:      {match: 'mlp\.(gate|up)_proj',   algorithm: muon,  lr: 2.5e-3}
   mlp_down:    {match: 'mlp\.down_proj',        algorithm: muon,  lr: 2.5e-3}
-  embed:       {match: 'embed_tokens',          algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}
+  embed:       {match: 'embed_tokens',          algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8, wd: 0.0}
   final_norm:  {match: '^model\.norm\.',        algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}
   hidden_norm: {match: 'layernorm',             algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}

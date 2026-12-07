@@ -1,0 +1,13 @@
+# 150M AdamW-only control for the mid-training eval bump. Every group is AdamW.
+# The submit script scales every lr by one multiplier; the values below are the x1 point.
+adamw: {betas: [0.9, 0.95], eps: 1.0e-8, wd: 0.1}
+
+# first regex match wins, top to bottom; every parameter must match exactly one group
+groups:
+  attn_qo:     {match: 'self_attn\.(q|o)_proj', algorithm: adamw, lr: 2.0e-3}
+  attn_kv:     {match: 'self_attn\.(k|v)_proj', algorithm: adamw, lr: 2.0e-3}
+  mlp_up:      {match: 'mlp\.(gate|up)_proj',   algorithm: adamw, lr: 2.0e-3}
+  mlp_down:    {match: 'mlp\.down_proj',        algorithm: adamw, lr: 2.0e-3}
+  embed:       {match: 'embed_tokens',          algorithm: adamw, lr: 2.0e-3, wd: 0.0}
+  final_norm:  {match: '^model\.norm\.',        algorithm: adamw, lr: 2.0e-3}
+  hidden_norm: {match: 'layernorm',             algorithm: adamw, lr: 2.0e-3}

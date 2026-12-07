@@ -13,6 +13,6 @@ groups:
   mlp_up:      {match: 'mlp\.(gate|up)_proj', algorithm: muon, lr: 0.0025}  # H
   mlp_down:    {match: 'mlp\.down_proj', algorithm: muon, lr: 0.0025}  # I
   # embed_tokens is tied with lm_head: unembedding columns M, Q, T cover both.
-  embed:       {match: 'embed_tokens', algorithm: adamw, lr: 0.0012, eps: 1.0e-8, wd: 0.1}  # M, Q, T
+  embed:       {match: 'embed_tokens', algorithm: adamw, lr: 0.0012, eps: 1.0e-8, wd: 0.0}  # M, Q, T
   final_norm:  {match: '^model\.norm\.', algorithm: adamw, lr: 0.0012, eps: 1.0e-8}  # L, Q
   hidden_norm: {match: 'layernorm', algorithm: adamw, lr: 0.0012, eps: 1.0e-8}  # N, P
