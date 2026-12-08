@@ -1,9 +1,12 @@
-from transformers import AutoTokenizer, LlamaConfig, AutoModelForCausalLM, Gemma4TextConfig
+from huggingface_hub.dataclasses import strict
+from transformers import AutoConfig, AutoTokenizer, LlamaConfig, AutoModelForCausalLM, LlamaForCausalLM, LlamaModel, Gemma4TextConfig, initialization as init
+from transformers.models.llama.modeling_llama import LlamaPreTrainedModel
 import torch.distributed as dist
 from liger_kernel.transformers import apply_liger_kernel_to_llama
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, slice_logits_to_keep
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+import torch, torch.nn as nn, torch.nn.functional as F
 
 """
 Requested budget	Layers (L)  Hidden (d)	MLP (m)	Query heads	KV heads	Actual parameters
@@ -67,6 +70,8 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
 
     if isinstance(cfg, Gemma4ScaleConfig):
         return build_gemma4(cfg, attn_impl)
+    if isinstance(cfg, LlamaKBScaleConfig):
+        return build_llama3KB(cfg, attn_impl)
 
     config = LlamaConfig(
         vocab_size=128256,
@@ -193,6 +198,134 @@ def build_gemma4(cfg, attn_impl):
         use_cache=False,
     )
     return Gemma4LigerForCausalLM._from_config(config, attn_implementation=attn_impl)
+
+class KnowledgeBase(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(config.kb_entries, config.kb_dim))
+
+class KBCrossAttn(nn.Module):
+    """Replaces LlamaMLP. act(Q K^T / sqrt(d_q) + B1(E)) V + b2, arXiv 2501.00823 eq. 1-5, 9."""
+    def __init__(self, config, kb):
+        super().__init__()
+        d, dq, de = config.hidden_size, config.kb_q_dim, config.kb_dim
+        self._kb = [kb]                                # plain list: E registered once, at model.kb
+        self.q_proj = nn.Linear(d, dq, bias=False)
+        self.k_proj = nn.Linear(de, dq, bias=False)
+        self.v_proj = nn.Linear(de, d, bias=False)
+        self.thresh = nn.Linear(de, 1)                 # B1^l(E)
+        self.out_bias = nn.Parameter(torch.zeros(d))   # b2^l
+        self.scale = dq ** -0.5
+
+    def forward(self, x):
+        E = self._kb[0].weight
+        k, v = self.k_proj(E), self.v_proj(E)
+        b1 = self.thresh(E).squeeze(-1)
+        s = F.gelu(self.q_proj(x) @ k.T * self.scale + b1)   # paper: F.relu
+        return s @ v + self.out_bias
+
+@strict
+class LlamaKBConfig(LlamaConfig):
+    model_type = "llama_kb"
+    kb_entries: int | None = None   # N: rows of the shared knowledge base E
+    kb_dim: int | None = None       # d_E
+    kb_q_dim: int | None = None     # d_q, defaults to hidden_size
+
+    def __post_init__(self, **kwargs):
+        if self.kb_q_dim is None:
+            self.kb_q_dim = self.hidden_size
+        super().__post_init__(**kwargs)
+
+class LlamaKBPreTrainedModel(LlamaPreTrainedModel):
+    config_class = LlamaKBConfig
+
+    @torch.no_grad()
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if isinstance(module, KnowledgeBase):
+            init.normal_(module.weight, std=1.0)
+        elif isinstance(module, KBCrossAttn):
+            de, std = self.config.kb_dim, self.config.initializer_range
+            init.normal_(module.q_proj.weight, std=std)
+            init.normal_(module.k_proj.weight, std=de ** -0.5)
+            init.normal_(module.v_proj.weight, std=std * de ** -0.5)
+            init.zeros_(module.thresh.weight); init.zeros_(module.thresh.bias)
+            init.zeros_(module.out_bias)
+
+class LlamaKBModel(LlamaKBPreTrainedModel, LlamaModel):
+    def __init__(self, config):
+        super().__init__(config)
+        self.kb = KnowledgeBase(config)                  # E, registered once at model.kb
+        for layer in self.layers:
+            layer.mlp = KBCrossAttn(config, self.kb)     # decoder layer itself unchanged
+        self.post_init()
+
+class LlamaKBForCausalLM(LlamaKBPreTrainedModel, LlamaForCausalLM):
+    def __init__(self, config):
+        LlamaKBPreTrainedModel.__init__(self, config)    # skips LlamaForCausalLM.__init__,
+        self.model = LlamaKBModel(config)                # which would build a plain LlamaModel
+        self.vocab_size = config.vocab_size
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.post_init()
+    # forward is inherited from LlamaForCausalLM
+
+AutoConfig.register("llama_kb", LlamaKBConfig)
+AutoModelForCausalLM.register(LlamaKBConfig, LlamaKBForCausalLM)
+
+class LlamaKBScaleConfig(ModelScaleConfig):
+    """Llama with every MLP replaced by cross-attention to one shared KB E [kb_entries, kb_dim]."""
+    def __init__(self, layers, hidden_size, mlp, heads, kv_heads, kb_entries, kb_dim, kb_q_dim=None):
+        super().__init__(layers, hidden_size, mlp, heads, kv_heads)
+        self.kb_entries, self.kb_dim = kb_entries, kb_dim
+        self.kb_q_dim = kb_q_dim or hidden_size
+
+    def total_params(self):
+        L, d, m, dq, de = self.layers, self.hidden_size, self.mlp, self.kb_q_dim, self.kb_dim
+        kb_layer = d * dq + de * dq + de * d + (de + 1) + d          # q, k, v, thresh, out_bias
+        return super().total_params() - L * 3 * d * m + L * kb_layer + self.kb_entries * de
+
+    def flops_per_token(self, seq_len):
+        # E is counted once but used by every layer, so count per-token MACs, not 6N.
+        L, d, m, N, dq = self.layers, self.hidden_size, self.mlp, self.kb_entries, self.kb_q_dim
+        dense = super().total_params() - L * 3 * d * m + L * (d * dq + N * (dq + d))
+        return 6 * dense + 6 * L * self.heads * self.HEAD_DIM * seq_len
+
+predefined_scales.update({   # N, d_E matched to the SwiGLU baseline in params and FLOPs/token
+    "llama3-kb-150M": LlamaKBScaleConfig(6,  768,  3072, 12, 3, kb_entries=4224,  kb_dim=2880),
+    "llama3-kb-300M": LlamaKBScaleConfig(9,  1024, 5184, 16, 4, kb_entries=7296,  kb_dim=5184),
+    "llama3-kb-500M": LlamaKBScaleConfig(11, 1536, 4672, 24, 6, kb_entries=6272,  kb_dim=5248),
+    "llama3-kb-750M": LlamaKBScaleConfig(13, 1792, 5888, 28, 7, kb_entries=7936,  kb_dim=6784),
+    "llama3-kb-1B":   LlamaKBScaleConfig(15, 1792, 8000, 28, 7, kb_entries=11136, kb_dim=9216),
+})
+
+def build_llama3KB(cfg, attn_impl):
+    config = LlamaKBConfig(
+        vocab_size=128256,
+        hidden_size=cfg.hidden_size,
+        intermediate_size=cfg.mlp,          # unused: every MLP is replaced by KBCrossAttn
+        num_hidden_layers=cfg.layers,
+        num_attention_heads=cfg.heads,
+        num_key_value_heads=cfg.kv_heads,
+        head_dim=cfg.HEAD_DIM,
+        hidden_act="silu",
+        max_position_embeddings=8192,
+        rms_norm_eps=1e-5,
+        rope_theta=500000.0,
+        tie_word_embeddings=True,
+        attention_bias=False,
+        mlp_bias=False,
+        initializer_range=0.02,
+        bos_token_id=128000,
+        eos_token_id=128001,
+        use_cache=False,
+        kb_entries=cfg.kb_entries,
+        kb_dim=cfg.kb_dim,
+        kb_q_dim=cfg.kb_q_dim,
+    )
+    # patches LlamaForCausalLM.forward at class level; LlamaKBForCausalLM inherits it
+    apply_liger_kernel_to_llama(rope=False, rms_norm=False, swiglu=False,
+                                cross_entropy=False, fused_linear_cross_entropy=True)
+    return LlamaKBForCausalLM._from_config(config, attn_implementation=attn_impl)
 
 def save_model(model, path):
     model.module.save_pretrained(path)

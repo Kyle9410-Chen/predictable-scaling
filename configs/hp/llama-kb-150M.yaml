@@ -1,0 +1,18 @@
+# 150M / 30B row of the "hyper parameter transfer" sheet (= current baseline).
+# Final values only; columns from sheet "Muon fixed batchsize".
+# Write floats with a dot or as-is: "1e-8" is accepted (coerced), but prefer 1.0e-8.
+
+muon:  {momentum: 0.95, wd: 0.1}                          # K, J
+adamw: {one_minus_betas: [0.1, 0.001], wd: 0.1}           # R, S (1-beta, pasted as-is), T
+
+# first regex match wins, top to bottom; every parameter must match exactly one group
+groups:
+  attn_qo:     {match: 'self_attn\.(q|o)_proj', algorithm: muon,  lr: 2.5e-3}
+  attn_kv:     {match: 'self_attn\.(k|v)_proj', algorithm: muon,  lr: 2.5e-3}
+  kb_q:        {match: 'mlp\.q_proj',           algorithm: muon,  lr: 2.5e-3}
+  kb_kv:       {match: 'mlp\.(k|v)_proj',       algorithm: muon,  lr: 2.5e-3}
+  kb_bias:     {match: 'mlp\.(thresh|out_bias)', algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8, wd: 0.0}
+  kb_table:    {match: '^model\.kb\.',          algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8, wd: 0.0}
+  embed:       {match: 'embed_tokens',          algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8, wd: 0.0}
+  final_norm:  {match: '^model\.norm\.',        algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}
+  hidden_norm: {match: 'layernorm',             algorithm: adamw, lr: 1.2e-3, eps: 1.0e-8}
