@@ -205,23 +205,23 @@ class KnowledgeBase(nn.Module):
         self.weight = nn.Parameter(torch.empty(config.kb_entries, config.kb_dim))
 
 class KBCrossAttn(nn.Module):
-    """Replaces LlamaMLP. act(Q K^T / sqrt(d_q) + B1(E)) V + b2, arXiv 2501.00823 eq. 1-5, 9."""
     def __init__(self, config, kb):
         super().__init__()
         d, dq, de = config.hidden_size, config.kb_q_dim, config.kb_dim
-        self._kb = [kb]                                # plain list: E registered once, at model.kb
+        self._kb = [kb]
         self.q_proj = nn.Linear(d, dq, bias=False)
         self.k_proj = nn.Linear(de, dq, bias=False)
         self.v_proj = nn.Linear(de, d, bias=False)
-        self.thresh = nn.Linear(de, 1)                 # B1^l(E)
-        self.out_bias = nn.Parameter(torch.zeros(d))   # b2^l
+        self.b1 = nn.Parameter(torch.zeros(config.kb_entries))   # replaces thresh = Linear(d_E, 1)
+        self.out_bias = nn.Parameter(torch.zeros(d))
         self.scale = dq ** -0.5
 
     def forward(self, x):
         E = self._kb[0].weight
+        E = F.rms_norm(E, (E.shape[-1],))                         # unit-RMS rows
         k, v = self.k_proj(E), self.v_proj(E)
-        b1 = self.thresh(E).squeeze(-1)
-        s = F.gelu(self.q_proj(x) @ k.T * self.scale + b1)   # paper: F.relu
+        q = F.rms_norm(self.q_proj(x), (self.q_proj.out_features,))   # QK-norm style
+        s = F.gelu(q @ k.T * self.scale + self.b1)
         return s @ v + self.out_bias
 
 @strict
@@ -249,7 +249,7 @@ class LlamaKBPreTrainedModel(LlamaPreTrainedModel):
             init.normal_(module.q_proj.weight, std=std)
             init.normal_(module.k_proj.weight, std=de ** -0.5)
             init.normal_(module.v_proj.weight, std=std * de ** -0.5)
-            init.zeros_(module.thresh.weight); init.zeros_(module.thresh.bias)
+            init.zeros_(module.b1)
             init.zeros_(module.out_bias)
 
 class LlamaKBModel(LlamaKBPreTrainedModel, LlamaModel):
@@ -280,8 +280,9 @@ class LlamaKBScaleConfig(ModelScaleConfig):
         self.kb_q_dim = kb_q_dim or hidden_size
 
     def total_params(self):
+        N = self.kb_entries
         L, d, m, dq, de = self.layers, self.hidden_size, self.mlp, self.kb_q_dim, self.kb_dim
-        kb_layer = d * dq + de * dq + de * d + (de + 1) + d          # q, k, v, thresh, out_bias
+        kb_layer = d * dq + de * dq + de * d + N + d          # q, k, v, thresh, out_bias
         return super().total_params() - L * 3 * d * m + L * kb_layer + self.kb_entries * de
 
     def flops_per_token(self, seq_len):
