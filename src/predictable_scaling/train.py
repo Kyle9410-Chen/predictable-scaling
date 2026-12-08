@@ -83,7 +83,8 @@ def train(
             config=log_config.config,
             )
         if log_config.token_embed_norm and log_config.metrics_dir:
-            os.makedirs(Path(log_config.metrics_dir) / "token_embed_norm", exist_ok=True)
+            for sub in ("token_embed_norm", "token_eff_unembed_norm", "final_norm_gain"):
+                os.makedirs(Path(log_config.metrics_dir) / sub, exist_ok=True)
     
     model.train()
 
@@ -292,14 +293,35 @@ def train(
             m = model.module
             W = m.lm_head.weight
             g = m.model.norm.weight
-            row_norms = W.detach().float().norm(dim=1)  # (vocab,), one L2 norm per token
+            with torch.no_grad():
+                Wf, gf = W.detach().float(), g.detach().float()
+                row_norms = Wf.norm(dim=1)              # (vocab,)  ||w_i||
+                eff_row_norms = (Wf * gf).norm(dim=1)   # (vocab,)  ||g ⊙ w_i||, the logit scale per token
             if log_config.token_embed_norm:
-                np.save(os.path.join(log_config.metrics_dir, "token_embed_norm", f"step_{step:07d}.npy"),
-                        row_norms.cpu().numpy())
+                d = log_config.metrics_dir
+                np.save(os.path.join(d, "token_embed_norm",   f"step_{step:07d}.npy"), row_norms.cpu().numpy())
+                np.save(os.path.join(d, "token_eff_unembed_norm", f"step_{step:07d}.npy"), eff_row_norms.cpu().numpy())
+                np.save(os.path.join(d, "final_norm_gain",    f"step_{step:07d}.npy"), gf.cpu().numpy())  # (hidden,)
+            q = torch.tensor([0.1, 0.5, 0.9], device=gf.device)
+            gq = gf.quantile(q)
+            eq = eff_row_norms.quantile(q)
             wandb.log({
                 "train/erank_unembed": effective_rank(W),
                 "train/erank_unembed_effective": effective_rank(W * g),
                 "train/embed_l2_norm": row_norms.norm().item(),
+                # final-norm gain g
+                "train/final_norm_gain/mean": gf.mean().item(),
+                "train/final_norm_gain/abs_mean": gf.abs().mean().item(),
+                "train/final_norm_gain/l2_norm": gf.norm().item(),
+                "train/final_norm_gain/median": gq[1].item(),
+                "train/final_norm_gain/p10": gq[0].item(),
+                "train/final_norm_gain/p90": gq[2].item(),
+                # effective unembedding g ⊙ W
+                "train/eff_unembed/l2_norm": eff_row_norms.norm().item(),   # = ||W*g||_F
+                "train/eff_unembed/row_mean": eff_row_norms.mean().item(),
+                "train/eff_unembed/row_median": eq[1].item(),
+                "train/eff_unembed/row_p10": eq[0].item(),
+                "train/eff_unembed/row_p90": eq[2].item(),
             }, step=step)
 
         if tokens_seen >= max_tokens:
