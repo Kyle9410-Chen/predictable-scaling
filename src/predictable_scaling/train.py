@@ -83,7 +83,7 @@ def train(
             config=log_config.config,
             )
         if log_config.token_embed_norm and log_config.metrics_dir:
-            for sub in ("token_embed_norm", "token_eff_unembed_norm", "final_norm_gain"):
+            for sub in ("token_embed_norm", "token_eff_unembed_norm", "final_norm_gain", "svd_unembed", "svd_eff_unembed"):
                 os.makedirs(Path(log_config.metrics_dir) / sub, exist_ok=True)
     
     model.train()
@@ -302,6 +302,10 @@ def train(
                 np.save(os.path.join(d, "token_embed_norm",   f"step_{step:07d}.npy"), row_norms.cpu().numpy())
                 np.save(os.path.join(d, "token_eff_unembed_norm", f"step_{step:07d}.npy"), eff_row_norms.cpu().numpy())
                 np.save(os.path.join(d, "final_norm_gain",    f"step_{step:07d}.npy"), gf.cpu().numpy())  # (hidden,)
+                s_W  = torch.linalg.svdvals(Wf)          # (768,)
+                s_Wg = torch.linalg.svdvals(Wf * gf)
+                np.save(os.path.join(d, "svd_unembed",     f"step_{step:07d}.npy"), s_W.cpu().numpy())
+                np.save(os.path.join(d, "svd_eff_unembed", f"step_{step:07d}.npy"), s_Wg.cpu().numpy())
             q = torch.tensor([0.1, 0.5, 0.9], device=gf.device)
             gq = gf.quantile(q)
             eq = eff_row_norms.quantile(q)
