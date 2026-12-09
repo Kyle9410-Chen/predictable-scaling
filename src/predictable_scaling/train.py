@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from predictable_scaling.main import DistInfo
 
 class LogConfig:
-    def __init__(self, name, log_every: int=10,eval_every: int=100, tags: list[str]=["baseline"], config: dict=None, profile=False, token_embed_norm=False, metrics_dir=""):
+    def __init__(self, name, log_every: int=10,eval_every: int=100, tags: list[str]=["baseline"], config: dict=None, profile=False, token_embed_norm=False, 
+                 metrics_dir="", untie_embedding=False):
         self.project = "lab8"
         self.name = name
         self.log_every = log_every
@@ -27,6 +28,7 @@ class LogConfig:
         self.config = config
         self.profile = profile
         self.token_embed_norm = token_embed_norm
+        self.untie_embedding = untie_embedding
         self.metrics_dir = metrics_dir
 
         if token_embed_norm and metrics_dir == "":
@@ -85,6 +87,10 @@ def train(
         if log_config.token_embed_norm and log_config.metrics_dir:
             for sub in ("token_embed_norm", "token_eff_unembed_norm", "final_norm_gain", "svd_unembed", "svd_eff_unembed"):
                 os.makedirs(Path(log_config.metrics_dir) / sub, exist_ok=True)
+            
+            if log_config.untie_embedding:
+                for sub in ("embed_token_norm", "svd_embed_token"):
+                    os.makedirs(Path(log_config.metrics_dir) / sub, exist_ok=True)
     
     model.train()
 
@@ -134,7 +140,9 @@ def train(
         # we need to take the batch loss in different device. so use no_sync
         with (model.no_sync() if measure else nullcontext()):
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(**batch).loss
+                out = model(**batch)
+                loss = out.loss
+            z_loss = getattr(out, "z_loss", None)
             if log_config.profile:
                 t1 = _t()
             loss.backward()
@@ -242,6 +250,10 @@ def train(
             dist.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
             dist.all_reduce(max_loss, op=dist.ReduceOp.MAX)
 
+            if z_loss is not None:
+                avg_z_loss = z_loss.detach().float().clone()
+                dist.all_reduce(avg_z_loss, op=dist.ReduceOp.AVG)
+
             now = time.perf_counter()
             tokens_per_sec = (tokens_seen - last_token) / (now - last_time)
             last_time, last_token = time.perf_counter(), tokens_seen
@@ -258,7 +270,10 @@ def train(
                         **{f"train/lr_{g.get('name', i)}": float(g["lr"]) for i, g in enumerate(opt.param_groups)},
                         "train/total_tokens": tokens_seen,
                         "train/tokens_per_second": tokens_per_sec,
-                        "train/mfu": mfu
+                        "train/mfu": mfu,
+                        **({"train/z_loss": avg_z_loss.item(),                     # z_coef * mean (log Z)^2, part of train/loss
+                            "train/ce_loss": avg_loss.item() - avg_z_loss.item()}       # compare runs on this, not train/loss
+                           if z_loss is not None else {}),
                     }, 
                     step=step
                 )
@@ -327,6 +342,18 @@ def train(
                 "train/eff_unembed/row_p10": eq[0].item(),
                 "train/eff_unembed/row_p90": eq[2].item(),
             }, step=step)
+
+            if log_config.untie_embedding:
+                W_embed_token = m.model.embed_tokens.weight
+                Wf_embed = W_embed_token.detach().float()
+                row_norms = Wf_embed.norm(dim=1)
+                np.save(os.path.join(log_config.metrics_dir, "embed_token_norm", f"step_{step:07d}.npy"), row_norms.cpu().numpy())
+                s_W_embed = torch.linalg.svdvals(Wf_embed)
+                np.save(os.path.join(log_config.metrics_dir, "svd_embed_token", f"step_{step:07d}.npy"), s_W_embed.cpu().numpy())
+                wandb.log({
+                    "train/erank_embed_token": effective_rank(W_embed_token),
+                    "train/embed_token_l2_norm": row_norms.norm().item()
+                })
 
         if tokens_seen >= max_tokens:
             break

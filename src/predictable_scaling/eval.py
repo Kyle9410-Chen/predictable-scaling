@@ -22,11 +22,12 @@ def eval(model, eval_loader: torch.utils.data.DataLoader, dist_info):
             batch = {k: v.to(dist_info.device, non_blocking=True) for k, v in batch.items()}
 
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(
+                out = model(
                     input_ids=batch["input_ids"],
                     attention_mask=batch["attention_mask"],
                     labels=batch["labels"]
-                ).loss
+                )
+                loss = out.loss - (getattr(out, "z_loss", None) or 0)
             n = (batch["labels"][:, 1:] != -100).sum()
             totals[0] += loss.double() * n
             totals[1] += n

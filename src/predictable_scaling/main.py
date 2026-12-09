@@ -74,10 +74,12 @@ def get_args():
     p.add_argument("--save-dir", type=str, default="models")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--save-token-embed-norm", action="store_true")
+    p.add_argument("--z-loss", type=float, default=0.0)
 
     # per-module hyperparameters (muon / soap-muon). when set, replaces the --adam_* / --muon_* / --wd flags
     p.add_argument("--hp-config", type=str, default="") # yaml, see hparams.py
     p.add_argument("--hp", action="append", default=[]) # repeatable dotted override, e.g. --hp groups.embed.lr=3e-3
+    p.add_argument("--untie-embedding", action="store_true")
 
     # checkpoint and branch
     p.add_argument("--ckpt-at", type=str, default="") # comma seperated value. save checkpoint at token count
@@ -104,7 +106,7 @@ def main():
     try:
         src = args.branch_from if args.branch_from != "" else None
         
-        model = build_model(scale=args.scale).to(dist_info.device)
+        model = build_model(scale=args.scale, tie_embedding=not args.untie_embedding, z_loss=args.z_loss).to(dist_info.device)
         if src:
             load_model_weights(src, model, dist_info.device)
 
@@ -184,6 +186,12 @@ def main():
                                     workers=4, shuffle=not args.no_shuffle, block_rows=args.block_rows,
                                     num_eval_fragment=0 if args.no_shuffle else 2,
                                     reverse=args.data_reverse, seed=args.data_seed)
+        
+        eval_loader = None
+        if not args.no_shuffle:   # with --no-shuffle nothing is held out
+            eval_loader = load_dataset(args.dataset, dist_info.rank, dist_info.world_size, split="eval",
+                                       batch_size=args.batch_size, seq_len=seq_len, version=args.dataset_version,
+                                       workers=2, shuffle=True, seed=args.data_seed)   # same seed → exactly the fragments this run never trains on
 
         if args.lr_scheduler == "wsd":
             shape = wsd_shape(decay_frac=args.decay_frac, min_ratio=args.lr_min_ratio)
@@ -220,6 +228,7 @@ def main():
             model=model,
             opt=opt, 
             train_loader=train_loader, 
+            eval_loader=eval_loader,
             scheduler=scheduler,
             dist_info=dist_info, 
             max_tokens=max_tokens, 

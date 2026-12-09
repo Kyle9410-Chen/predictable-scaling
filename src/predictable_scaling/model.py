@@ -1,4 +1,4 @@
-from transformers import AutoTokenizer, LlamaConfig, AutoModelForCausalLM, Gemma4TextConfig
+from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM, AutoModelForCausalLM, Gemma4TextConfig
 import torch.distributed as dist
 from liger_kernel.transformers import apply_liger_kernel_to_llama
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, slice_logits_to_keep
@@ -54,7 +54,23 @@ predefined_scales = {
     "1B": ModelScaleConfig(15, 1792, 8000, 28, 7)
 }
 
-def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=None) -> AutoModelForCausalLM:
+class LlamaLigerForCausalLM(LlamaForCausalLM):
+    def __init__(self, config, z_loss: float = 0.0):
+        super().__init__(config)
+        self.flce = LigerFusedLinearCrossEntropyLoss(lse_square_scale=z_loss, return_z_loss=True)
+
+    def forward(self, input_ids=None, labels=None, logits_to_keep=0, **kwargs):
+        h = self.model(input_ids=input_ids, **kwargs).last_hidden_state
+        if labels is None:
+            return CausalLMOutputWithPast(logits=self.lm_head(slice_logits_to_keep(h, logits_to_keep)))
+        h = h[:, :-1].reshape(-1, h.size(-1)); y = labels[:, 1:].reshape(-1)
+        o = self.flce(self.lm_head.weight, h, y)
+        out = CausalLMOutputWithPast(loss=o.loss)
+        out.z_loss = o.z_loss
+        return out
+
+    
+def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=None, tie_embedding: bool=True, z_loss=0.0) -> AutoModelForCausalLM:
     cfg = None
 
     # custom config override default
@@ -87,7 +103,7 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
         #     "high_freq_factor": 4.0,
         #     "original_max_position_embeddings": 8192
         # },
-        tie_word_embeddings=True,
+        tie_word_embeddings=tie_embedding,
         attention_bias=False,
         mlp_bias=False,
         initializer_range=0.02,
@@ -100,7 +116,7 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
     apply_liger_kernel_to_llama(rope=False, rms_norm=False, swiglu=False,
                             cross_entropy=False, fused_linear_cross_entropy=True)
 
-    return AutoModelForCausalLM.from_config(config, attn_implementation=attn_impl)
+    return LlamaLigerForCausalLM._from_config(config, attn_implementation=attn_impl, z_loss=z_loss)
 
 class Gemma4ScaleConfig(ModelScaleConfig):
     """Text-only Gemma 4: 5:1 sliding/global, QK-norm, sandwich norms, no MoE/KV-sharing."""
