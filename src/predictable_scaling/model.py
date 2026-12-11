@@ -297,6 +297,8 @@ predefined_scales.update({   # N, d_E matched to the SwiGLU baseline in params a
     "llama3-kb-500M": LlamaKBScaleConfig(11, 1536, 4672, 24, 6, kb_entries=6272,  kb_dim=5248),
     "llama3-kb-750M": LlamaKBScaleConfig(13, 1792, 5888, 28, 7, kb_entries=7936,  kb_dim=6784),
     "llama3-kb-1B":   LlamaKBScaleConfig(15, 1792, 8000, 28, 7, kb_entries=11136, kb_dim=9216),
+    "llama3-kb-150M-de1536": LlamaKBScaleConfig(6, 768, 3072, 12, 3, kb_entries=4224, kb_dim=1536),
+    "llama3-kb-150M-de768":  LlamaKBScaleConfig(6, 768, 3072, 12, 3, kb_entries=4224, kb_dim=768),
 })
 
 def build_llama3KB(cfg, attn_impl):

@@ -85,7 +85,11 @@ def train(
         if log_config.token_embed_norm and log_config.metrics_dir:
             for sub in ("token_embed_norm", "token_eff_unembed_norm", "final_norm_gain"):
                 os.makedirs(Path(log_config.metrics_dir) / sub, exist_ok=True)
-    
+
+    # see how knowledge base moves
+    kb = getattr(getattr(model, "module", model).model, "kb", None)
+    E0 = kb.weight.detach().clone() if kb is not None else None
+
     model.train()
 
     # start from resume state if any
@@ -290,6 +294,13 @@ def train(
                 wandb.log({"eval/suite_eval_seconds": eval_end - eval_start}, step=step) # the score function is paloma in our case
 
         if dist_info.is_main and step % log_config.eval_every == 0:
+            if E0 is not None:
+                E = kb.weight.detach()
+                cos = torch.nn.functional.cosine_similarity(E, E0, dim=1)
+                wandb.log({
+                    "kb/cos_to_init_mean": cos.mean().item(),
+                    "kb/row_rms": E.pow(2).mean(1).sqrt().mean().item()
+                })
             m = model.module
             W = m.lm_head.weight
             g = m.model.norm.weight
