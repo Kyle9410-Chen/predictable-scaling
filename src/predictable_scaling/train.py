@@ -268,6 +268,23 @@ def train(
                 )
                 print(f"step={step} tokens={tokens_seen:,} loss={avg_loss.item():.4f} loss_max={max_loss.item():.4f}")
 
+            # PKM: how much of E the retrieval actually uses since the last log (rank 0's tokens)
+            pkm = [l.mlp for l in getattr(model, "module", model).model.layers if hasattr(l.mlp, "usage")]
+            if pkm:
+                if dist_info.is_main:
+                    stats = {}
+                    for i, b in enumerate(pkm):
+                        u = b.usage.double()
+                        p = u / u.sum().clamp_min(1e-12)
+                        ent = -(p * p.clamp_min(1e-30).log()).sum()
+                        stats[f"pkm/rows_hit_frac/L{i}"] = (u > 0).double().mean().item()
+                        stats[f"pkm/eff_rows_frac/L{i}"] = (ent.exp() / u.numel()).item()  # exp(entropy) / N
+                    hit = torch.stack([b.usage > 0 for b in pkm]).any(0)                    # E is shared
+                    stats["pkm/rows_hit_frac/any_layer"] = hit.double().mean().item()
+                    wandb.log(stats, step=step)
+                for b in pkm:
+                    b.usage.zero_()
+
         # evaluation
         if eval_loader is not None and step % log_config.eval_every == 0:
             eval_start = time.perf_counter()
