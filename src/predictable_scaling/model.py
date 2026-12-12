@@ -205,6 +205,48 @@ class KnowledgeBase(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(config.kb_entries, config.kb_dim))
 
+class MemoryPlus(nn.Module):
+    # from https://arxiv.org/pdf/2412.09764
+    def __init__(self, config, kb):
+        super().__init__()
+        d, de, = config.hidden_size, config.kb_dim
+        self.H, self.dk, self.topk = config.kb_heads, config.kb_key_dim, config.kb_topk
+        self._kb = [kb]
+        self.n = math.isqrt(config.kb_entries)
+        assert self.n * self.n == config.kb_entries, "PKM needs kb_entries = n^2"
+        assert self.dk % 2 == 0 and self.topk <= self.n
+        self.keys = nn.Parameter(torch.empty(2, self.H, self.n, self.dk // 2))
+        self.swilu_proj = nn.Linear(d, de, bias=False)
+        self.value_proj = nn.Linear(de, d, bias=False)
+        self.q_proj = nn.Linear(d,  self.H * self.dk, bias=False)
+        self.register_buffer("usage", torch.zeros(config.kb_entries), persistent=False)
+
+    def forward(self, x):
+        shp, H, k, n, h = x.shape[:-1], self.H, self.topk, self.n, self.dk // 2
+        q = self.q_proj(x).view(-1, H, 2, h)
+        q = F.rms_norm(q, (h,))                                          # unit-RMS half-queries
+        s1 = torch.einsum("thd,hnd->thn", q[:, :, 0], self.keys[0])      # [T, H, n]
+        s2 = torch.einsum("thd,hnd->thn", q[:, :, 1], self.keys[1])
+        v1, i1 = s1.topk(k, dim=-1)                                      # [T, H, k]
+        v2, i2 = s2.topk(k, dim=-1)
+        cand = (v1.unsqueeze(-1) + v2.unsqueeze(-2)).flatten(-2)         # [T, H, k*k]
+        scores, c = cand.topk(k, dim=-1)                                 # [T, H, k]
+        idx = i1.gather(-1, c // k) * n + i2.gather(-1, c % k)           # row ids into E
+        w = scores.float().softmax(-1).to(x.dtype)
+        if self.training:
+            with torch.no_grad():
+                self.usage.index_add_(0, idx.reshape(-1), w.reshape(-1).float())
+
+        E = self._kb[0].weight
+        E = F.rms_norm(E, (E.shape[-1],))                                # unit-RMS rows, as in KBCrossAttn
+        # fused gather + weighted sum: never materializes [T, H*k, d_E]
+        y = F.embedding_bag(idx.reshape(-1, H * k), E, mode="sum",
+                            per_sample_weights=w.reshape(-1, H * k))     # [T, d_E]
+
+        y = y.view(*shp, -1)
+
+        return self.value_proj(y * F.silu(self.swilu_proj(x)))
+
 class KBCrossAttn(nn.Module):
     def __init__(self, config, kb):
         super().__init__()
@@ -279,7 +321,7 @@ class LlamaKBConfig(LlamaConfig):
     kb_entries: int | None = None   # N: rows of the shared knowledge base E
     kb_dim: int | None = None       # d_E
     kb_q_dim: int | None = None     # d_q, defaults to hidden_size
-    kb_type: str = "dense"          # "dense": KBCrossAttn over all N rows; "pkm": PKMCrossAttn
+    kb_type: str = "dense"          # "dense": KBCrossAttn over all N rows; "pkm": PKMCrossAttn; "memplus": MemoryPlus
     kb_heads: int = 4               # pkm: retrieval heads per layer
     kb_key_dim: int = 256           # pkm: query/key dim per head (split into two halves)
     kb_topk: int = 32               # pkm: rows of E read per head per token
@@ -310,12 +352,18 @@ class LlamaKBPreTrainedModel(LlamaPreTrainedModel):
             init.normal_(module.keys, std=(module.dk // 2) ** -0.5)      # half-scores ~ N(0, 1)
             init.normal_(module.v_proj.weight, std=std)
             init.zeros_(module.out_bias)
+        elif isinstance(module, MemoryPlus):
+            std = self.config.initializer_range
+            init.normal_(module.q_proj.weight, std=std)
+            init.normal_(module.keys, std=(module.dk // 2) ** -0.5)
+            init.normal_(module.swilu_proj.weight, std=std)
+            init.normal_(module.value_proj.weight, std=std)
 
 class LlamaKBModel(LlamaKBPreTrainedModel, LlamaModel):
     def __init__(self, config):
         super().__init__(config)
         self.kb = KnowledgeBase(config)                  # E, registered once at model.kb
-        block = {"dense": KBCrossAttn, "pkm": PKMCrossAttn}[config.kb_type]
+        block = {"dense": KBCrossAttn, "pkm": PKMCrossAttn, "memplus": MemoryPlus}[config.kb_type]
         for layer in self.layers:
             layer.mlp = block(config, self.kb)           # decoder layer itself unchanged
         self.post_init()
@@ -363,6 +411,7 @@ predefined_scales.update({   # N, d_E matched to the SwiGLU baseline in params a
 
 class LlamaPKMScaleConfig(LlamaKBScaleConfig):
     """Llama with every MLP replaced by PKMCrossAttn into one shared E [n^2, kb_dim]."""
+    kb_type = "pkm"
     def __init__(self, layers, hidden_size, mlp, heads, kv_heads, kb_subkeys, kb_dim,
                  kb_heads=4, kb_key_dim=256, kb_topk=32):
         super().__init__(layers, hidden_size, mlp, heads, kv_heads, kb_subkeys ** 2, kb_dim)
@@ -385,6 +434,19 @@ class LlamaPKMScaleConfig(LlamaKBScaleConfig):
 
 predefined_scales.update({   # params matched to the SwiGLU baseline; FLOPs/token far below it
     "llama3-pkm-150M": LlamaPKMScaleConfig(6, 768, 3072, 12, 3, kb_subkeys=256, kb_dim=512),
+})
+
+class LlamaMemoryPlusScaleConfig(LlamaPKMScaleConfig):
+    kb_type = "memplus"
+
+    def _layer(self, active):
+        d, de, H, dk, n = self.hidden_size, self.kb_dim, self.kb_heads, self.kb_key_dim, self.kb_subkeys
+        p = d * H * dk + H * n * dk + 2 * de * d           # q, sub-keys (2 x n x dk/2), value_proj, swilu_proj
+        return p + H * self.kb_topk * de if active else p   # + weighted gather of H*k rows of E
+
+predefined_scales.update({
+    "llama3-memplus-150M":    LlamaMemoryPlusScaleConfig(6, 768, 3072, 12, 3, kb_subkeys=256, kb_dim=3904),
+    "llama3-memplus-150M-h1": LlamaMemoryPlusScaleConfig(6, 768, 3072, 12, 3, kb_subkeys=256, kb_dim=4416, kb_heads=1),
 })
 
 def build_llama3KB(cfg, attn_impl):
@@ -410,7 +472,7 @@ def build_llama3KB(cfg, attn_impl):
         kb_entries=cfg.kb_entries,
         kb_dim=cfg.kb_dim,
         kb_q_dim=cfg.kb_q_dim,
-        **({"kb_type": "pkm", "kb_heads": cfg.kb_heads, "kb_key_dim": cfg.kb_key_dim,
+        **({"kb_type": cfg.kb_type, "kb_heads": cfg.kb_heads, "kb_key_dim": cfg.kb_key_dim,
             "kb_topk": cfg.kb_topk} if isinstance(cfg, LlamaPKMScaleConfig) else {}),
     )
     # patches LlamaForCausalLM.forward at class level; LlamaKBForCausalLM inherits it
