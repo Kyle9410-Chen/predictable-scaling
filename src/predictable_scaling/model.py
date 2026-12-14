@@ -8,6 +8,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 import torch, torch.nn as nn, torch.nn.functional as F
 import math
+from predictable_scaling.kb_kernels import weighted_gather
 
 """
 Requested budget	Layers (L)  Hidden (d)	MLP (m)	Query heads	KV heads	Actual parameters
@@ -240,8 +241,7 @@ class MemoryPlus(nn.Module):
         E = self._kb[0].weight
         E = F.rms_norm(E, (E.shape[-1],))                                # unit-RMS rows, as in KBCrossAttn
         # fused gather + weighted sum: never materializes [T, H*k, d_E]
-        y = F.embedding_bag(idx.reshape(-1, H * k), E, mode="sum",
-                            per_sample_weights=w.reshape(-1, H * k))     # [T, d_E]
+        y = weighted_gather(E, idx.reshape(-1, H * k), w.reshape(-1, H * k))   # [T, d_E]
 
         y = y.view(*shp, -1)
 
@@ -311,8 +311,7 @@ class PKMCrossAttn(nn.Module):
         E = self._kb[0].weight
         E = F.rms_norm(E, (E.shape[-1],))                                # unit-RMS rows, as in KBCrossAttn
         # fused gather + weighted sum: never materializes [T, H*k, d_E]
-        r = F.embedding_bag(idx.reshape(-1, H * k), E, mode="sum",
-                            per_sample_weights=w.reshape(-1, H * k))     # [T, d_E]
+        r = weighted_gather(E, idx.reshape(-1, H * k), w.reshape(-1, H * k))   # [T, d_E]
         return self.v_proj(r).view(*shp, -1) + self.out_bias
 
 @strict
