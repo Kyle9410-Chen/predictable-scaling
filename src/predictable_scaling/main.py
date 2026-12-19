@@ -18,7 +18,7 @@ from predictable_scaling.hparams import load_hp_config, resolve_groups, resolve_
 from predictable_scaling.dataloader import load_dataset
 from predictable_scaling.model import build_model, save_model, predefined_scales
 from predictable_scaling.train import train, LogConfig, BranchConfig, CkptConfig
-from predictable_scaling.scheduler import TokenLRScheduler, cosine_shape, wsd_shape, power_cool_shape
+from predictable_scaling.scheduler import TokenLRScheduler, cosine_shape, wsd_shape, power_cool_shape, inv_sqrt_after
 from predictable_scaling.checkpoint import load_model_weights, load_train_state
 from predictable_scaling.eval import PalomaEval, SuiteEval
 
@@ -80,6 +80,8 @@ def get_args():
     p.add_argument("--hp-config", type=str, default="") # yaml, see hparams.py
     p.add_argument("--hp", action="append", default=[]) # repeatable dotted override, e.g. --hp groups.embed.lr=3e-3
     p.add_argument("--untie-embedding", action="store_true")
+    p.add_argument("--fixnorm-step", type=int, default=None)
+    p.add_argument("--embed-lr-earlydecay", action="store_true")
 
     # checkpoint and branch
     p.add_argument("--ckpt-at", type=str, default="") # comma seperated value. save checkpoint at token count
@@ -196,11 +198,15 @@ def main():
         if args.lr_scheduler == "wsd":
             shape = wsd_shape(decay_frac=args.decay_frac, min_ratio=args.lr_min_ratio)
         elif args.lr_scheduler == "cosine":
-            shape = cosine_shape(min=args.lr_min_ratio)
+            shape = cosine_shape(min_ratio=args.lr_min_ratio)
         elif args.lr_scheduler == "powercool":
             shape = power_cool_shape(decay_frac=args.decay_frac, power=args.powercool_exp, min_ratio=args.lr_min_ratio)
         
-        scheduler = TokenLRScheduler(opt, shape, args.max_tokens)
+        shapes = {}
+        if args.embed_lr_earlydecay:
+            token_per_step=dist_info.world_size * (args.batch_size * seq_len - 1)
+            shapes = {"embed": inv_sqrt_after(shape, args.fixnorm_step * token_per_step / args.max_tokens)}
+        scheduler = TokenLRScheduler(opt, args.max_tokens, default_shape=shape, param_shapes=shapes)
 
         run_config = {
             **vars(args)
@@ -248,6 +254,7 @@ def main():
             branch_config=branch_config,
             ckpt_config=ckpt_config,
             flops_per_token=flops_per_token,
+            fixnorm_step=args.fixnorm_step,
             peak_flops=peak_flops,
         )
 

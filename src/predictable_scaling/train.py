@@ -73,6 +73,7 @@ def train(
         log_config: LogConfig=None,
         ckpt_config: CkptConfig=None,
         branch_config: BranchConfig=None,
+        fixnorm_step: int=None,
     ):
     
     start_state = branch_config.start_state if branch_config else {}
@@ -111,6 +112,9 @@ def train(
     else:
         next_roll = None
     pending_at = [t for t in ckpt_config.ckpt_at if t > tokens_seen] if ckpt_config else []
+
+    # control embedding norm
+    fixnorm_target = None
 
     if log_config.profile:
         from collections import defaultdict
@@ -197,6 +201,12 @@ def train(
 
         scheduler.update(tokens_seen)
         opt.step()
+        if fixnorm_step is not None and step >= fixnorm_step:
+            with torch.no_grad():
+                E = model.module.model.embed_tokens.weight          # tied -> also lm_head
+                if fixnorm_target is None:                        # capture each row's norm once
+                    fixnorm_target = E.float().norm(dim=1, keepdim=True).clamp_min(1e-8)
+                E.mul_((fixnorm_target / E.float().norm(dim=1, keepdim=True).clamp_min(1e-8)).to(E.dtype))
 
         if log_config.profile:
             t4 = _t()
