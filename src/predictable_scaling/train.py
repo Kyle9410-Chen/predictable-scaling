@@ -74,6 +74,9 @@ def train(
         ckpt_config: CkptConfig=None,
         branch_config: BranchConfig=None,
         fixnorm_step: int=None,
+        stop_tokens: int=None, # stop before max_tokens without changing the LR schedule
+        row_decay=None,        # rowdecay.RowDecay
+        opt_stats=None,        # rowdecay.OptStats (rank 0 only)
     ):
     
     start_state = branch_config.start_state if branch_config else {}
@@ -200,7 +203,15 @@ def train(
             t3 = _t()
 
         scheduler.update(tokens_seen)
+        if opt_stats is not None:
+            opt_stats.before_step(step)   # this step's grad vs Adam's state before the step
+        if row_decay is not None:
+            row_decay.before_step()
         opt.step()
+        if row_decay is not None:
+            row_decay.after_step()
+        if opt_stats is not None:
+            opt_stats.after_step(step, tokens_seen + token_per_step)
         if fixnorm_step is not None and step >= fixnorm_step:
             with torch.no_grad():
                 E = model.module.model.embed_tokens.weight          # tied -> also lm_head
@@ -365,7 +376,7 @@ def train(
                     "train/embed_token_l2_norm": row_norms.norm().item()
                 })
 
-        if tokens_seen >= max_tokens:
+        if tokens_seen >= max_tokens or (stop_tokens is not None and tokens_seen >= stop_tokens):
             break
 
         if log_config.profile:

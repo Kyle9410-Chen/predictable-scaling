@@ -83,6 +83,14 @@ def get_args():
     p.add_argument("--fixnorm-step", type=int, default=None)
     p.add_argument("--embed-lr-earlydecay", action="store_true")
 
+    # bump investigation (see rowdecay.py)
+    p.add_argument("--stop-tokens", type=float, default=0) # stop early; the LR schedule still follows --max-tokens
+    p.add_argument("--row-counts", type=str, default="") # np int array of per-token counts, defines never-seen / seen rows
+    p.add_argument("--row-decay", type=float, default=0.0) # embedding decay applied outside the optimizer (needs groups.embed.wd=0)
+    p.add_argument("--row-decay-rows", type=str, default="all", choices=["all", "never", "seen"])
+    p.add_argument("--row-decay-coupled", action="store_true") # L2 added to the gradient instead of decoupled decay
+    p.add_argument("--opt-stats-every", type=int, default=0) # dense optimizer-state logging to <save_dir>/opt_stats.jsonl
+
     # checkpoint and branch
     p.add_argument("--ckpt-at", type=str, default="") # comma seperated value. save checkpoint at token count
     p.add_argument("--branch-from", type=str, default="") # the checkpoint you want to branch from
@@ -178,10 +186,21 @@ def main():
         if args.opt == "muon" and dist_info.is_main:
             print([(g["name"], g["algorithm"], len(g["params"])) for g in opt.param_groups])
         
+        row_decay, opt_stats = None, None
+        if args.row_decay or args.opt_stats_every:
+            if not args.row_counts:
+                raise ValueError("--row-decay / --opt-stats-every need --row-counts")
+            from predictable_scaling.rowdecay import RowDecay, OptStats
+            if args.row_decay:
+                row_decay = RowDecay(model, opt, args.row_decay, args.row_decay_rows, args.row_counts,
+                                     args.row_decay_coupled, dist_info.device)
+
         start_state, skip, progress = None, None, None
         if src:
             start_state, progress = load_train_state(src, opt, dist_info, model)
             skip = {shard: frag + 1 for shard, frag in progress.items()}
+        if args.opt_stats_every and dist_info.is_main:   # after loading, so gain dims come from the start weights
+            opt_stats = OptStats(model, opt, args.row_counts, save_dir, args.opt_stats_every, dist_info.device)
 
         train_loader = load_dataset(args.dataset, dist_info.rank, dist_info.world_size, split="train", 
                                     batch_size=args.batch_size, seq_len=seq_len, skip=skip, version=args.dataset_version,
@@ -256,6 +275,9 @@ def main():
             flops_per_token=flops_per_token,
             fixnorm_step=args.fixnorm_step,
             peak_flops=peak_flops,
+            stop_tokens=int(args.stop_tokens) if args.stop_tokens else None,
+            row_decay=row_decay,
+            opt_stats=opt_stats,
         )
 
         dist.barrier()
