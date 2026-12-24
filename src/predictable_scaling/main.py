@@ -75,6 +75,7 @@ def get_args():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--save-token-embed-norm", action="store_true")
     p.add_argument("--z-loss", type=float, default=0.0)
+    p.add_argument("--qk-norm", action="store_true")
 
     # per-module hyperparameters (muon / soap-muon). when set, replaces the --adam_* / --muon_* / --wd flags
     p.add_argument("--hp-config", type=str, default="") # yaml, see hparams.py
@@ -116,7 +117,7 @@ def main():
     try:
         src = args.branch_from if args.branch_from != "" else None
         
-        model = build_model(scale=args.scale, tie_embedding=not args.untie_embedding, z_loss=args.z_loss).to(dist_info.device)
+        model = build_model(scale=args.scale, tie_embedding=not args.untie_embedding, z_loss=args.z_loss, qk_norm=args.qk_norm).to(dist_info.device)
         if src:
             load_model_weights(src, model, dist_info.device)
 

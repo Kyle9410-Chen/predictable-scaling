@@ -4,6 +4,7 @@ from liger_kernel.transformers import apply_liger_kernel_to_llama
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, slice_logits_to_keep
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+from transformers import Qwen3Config, Qwen3ForCausalLM
 
 """
 Requested budget	Layers (L)  Hidden (d)	MLP (m)	Query heads	KV heads	Actual parameters
@@ -69,8 +70,14 @@ class LlamaLigerForCausalLM(LlamaForCausalLM):
         out.z_loss = o.z_loss
         return out
 
-    
-def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=None, tie_embedding: bool=True, z_loss=0.0) -> AutoModelForCausalLM:
+class Qwen3LigerForCausalLM(Qwen3ForCausalLM):
+    """Our Llama + per-head RMSNorm on q and k before RoPE (Qwen3 attention); everything else identical."""
+    def __init__(self, config, z_loss: float = 0.0):
+        super().__init__(config)
+        self.flce = LigerFusedLinearCrossEntropyLoss(lse_square_scale=z_loss, return_z_loss=True)
+    forward = LlamaLigerForCausalLM.forward
+
+def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=None, tie_embedding: bool=True, z_loss=0.0, qk_norm: bool=False) -> AutoModelForCausalLM:
     cfg = None
 
     # custom config override default
@@ -116,6 +123,16 @@ def build_model(attn_impl="kernels-community/flash-attn3", scale="150M", config=
     apply_liger_kernel_to_llama(rope=False, rms_norm=False, swiglu=False,
                             cross_entropy=False, fused_linear_cross_entropy=True)
 
+    if qk_norm:
+        qcfg = Qwen3Config(
+            vocab_size=config.vocab_size, hidden_size=config.hidden_size, intermediate_size=config.intermediate_size,
+            num_hidden_layers=config.num_hidden_layers, num_attention_heads=config.num_attention_heads,
+            num_key_value_heads=config.num_key_value_heads, head_dim=config.head_dim, hidden_act="silu",
+            max_position_embeddings=config.max_position_embeddings, rms_norm_eps=config.rms_norm_eps,
+            rope_parameters=config.rope_parameters, tie_word_embeddings=tie_embedding, attention_bias=False,
+            initializer_range=config.initializer_range, bos_token_id=128000, eos_token_id=128001, use_cache=False)
+        return Qwen3LigerForCausalLM._from_config(qcfg, attn_implementation=attn_impl, z_loss=z_loss)
+    
     return LlamaLigerForCausalLM._from_config(config, attn_implementation=attn_impl, z_loss=z_loss)
 
 class Gemma4ScaleConfig(ModelScaleConfig):
