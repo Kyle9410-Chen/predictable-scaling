@@ -95,6 +95,11 @@ def get_args():
     # checkpoint and branch
     p.add_argument("--ckpt-at", type=str, default="") # comma seperated value. save checkpoint at token count
     p.add_argument("--branch-from", type=str, default="") # the checkpoint you want to branch from
+    p.add_argument("--trace-every", type=int, default=0)      # dense trajectory trace to <save_dir>/trace
+    p.add_argument("--trace-params", type=str, default="")    # comma separated regexes on parameter names
+    p.add_argument("--trace-state", type=str, default="exp_avg,momentum_buffer")  # optimizer state keys to save
+    p.add_argument("--trace-row-params", type=str, default="") # regex: these params are saved at sampled rows only
+    p.add_argument("--trace-rows", type=str, default="")      # e.g. never:2000,mid:2000,frequent:1000 (needs --row-counts)
 
     # dataset
     p.add_argument("--dataset", type=str, default="s3://flock-datasets/-projects/28/ben-kyle/dolma3_mix_150B_train")
@@ -203,6 +208,18 @@ def main():
         if args.opt_stats_every and dist_info.is_main:   # after loading, so gain dims come from the start weights
             opt_stats = OptStats(model, opt, args.row_counts, save_dir, args.opt_stats_every, dist_info.device)
 
+        trace = None
+        if args.trace_every:
+            from predictable_scaling.trace import Trace, sample_rows
+            rows = None
+            if args.trace_row_params:
+                if not (args.row_counts and args.trace_rows):
+                    raise ValueError("--trace-row-params needs --row-counts and --trace-rows")
+                rows = sample_rows(args.row_counts, args.trace_rows)
+            trace = Trace(model, opt, save_dir, args.trace_every, dist_info.rank,
+                          params=args.trace_params.split(","), state_keys=args.trace_state.split(","),
+                          row_params=args.trace_row_params or None, rows=rows)
+            
         train_loader = load_dataset(args.dataset, dist_info.rank, dist_info.world_size, split="train", 
                                     batch_size=args.batch_size, seq_len=seq_len, skip=skip, version=args.dataset_version,
                                     workers=4, shuffle=not args.no_shuffle, block_rows=args.block_rows,
@@ -279,8 +296,11 @@ def main():
             stop_tokens=int(args.stop_tokens) if args.stop_tokens else None,
             row_decay=row_decay,
             opt_stats=opt_stats,
+            trace=trace,
         )
-
+        if trace is not None:
+            trace.flush()
+            
         dist.barrier()
         if dist_info.is_main:
             save_model(model, save_dir)

@@ -77,6 +77,7 @@ def train(
         stop_tokens: int=None, # stop before max_tokens without changing the LR schedule
         row_decay=None,        # rowdecay.RowDecay
         opt_stats=None,        # rowdecay.OptStats (rank 0 only)
+        trace=None,
     ):
     
     start_state = branch_config.start_state if branch_config else {}
@@ -212,6 +213,8 @@ def train(
             row_decay.after_step()
         if opt_stats is not None:
             opt_stats.after_step(step, tokens_seen + token_per_step)
+        if trace is not None:
+            trace.after_step(step, tokens_seen + token_per_step)
         if fixnorm_step is not None and step >= fixnorm_step:
             with torch.no_grad():
                 E = model.module.model.embed_tokens.weight          # tied -> also lm_head
